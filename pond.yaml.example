@@ -14,6 +14,11 @@ address: pond.example.org
 # The Pond's key (pond.key) and TLS certificate (cert.pem, key.pem; a self-signed one is made if there is none).
 data_dir: /var/lib/pond
 
+# pond.key can be kept wrapped, so a copy of the data folder alone is not the Pond (pondctl key wrap). Then pondd needs what
+# unlocks it: a file holding a container secret (or POND_UNLOCK_SECRET_FILE, or POND_UNLOCK_SECRET), or a passphrase typed
+# when pondd starts in a terminal.
+# unlock_secret_file: /run/secrets/pond_unlock
+
 # Threads answering requests; 0 is one per CPU.
 threads: 0
 

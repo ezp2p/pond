@@ -4,7 +4,10 @@
 
 #include "harness.h"
 
+#include <sys/stat.h>
+
 #include "identity.h"
+#include "key.h"
 #include "reqsig.h"
 #include "seal.h"
 #include "text.h"
@@ -85,9 +88,69 @@ static void sealing()
     CHECK(seal_answer(key, 202, "", sealed) && sealed.size() == SEAL_TAG && open_answer(key, 202, sealed, opened) && opened.empty());
 }
 
+/* pond.key kept wrapped (key.h): opened by its secret or passphrase, not without; the Pond the same Pond throughout; and back
+ * to a plain line. */
+static void key_at_rest()
+{
+    char tmpl[] = "/tmp/pond-key-XXXXXX";
+    std::string dir = mkdtemp(tmpl);
+    std::string err;
+    PondKey made, k;
+    CHECK(create_key(dir, made, err));
+    CHECK(!key_wrapped(dir));
+    Unlock none, secret, pass, both, wrong;
+    secret.secret = "a container secret, long enough";
+    pass.passphrase = "correct horse";
+    both.secret = secret.secret;
+    both.passphrase = pass.passphrase;
+    wrong.secret = "another secret, long enough too";
+    Unlock short_secret;
+    short_secret.secret = "too short";
+    CHECK(!rewrap_key(dir, none, short_secret, err) && err.find("16 bytes") != std::string::npos);
+    CHECK(rewrap_key(dir, none, both, err, 10)); /* scrypt's cost lowered for the test */
+    std::string id;
+    CHECK(key_wrapped(dir, &id) && id == made.id);
+    std::ifstream f(dir + "/pond.key");
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    CHECK(text.find(hex(made.pub, 32)) == std::string::npos && text.find("\"kind\":\"secret\"") != std::string::npos);
+    struct stat sb;
+    CHECK(stat((dir + "/pond.key").c_str(), &sb) == 0 && (sb.st_mode & 077) == 0);
+    CHECK(!load_key(dir, k, err) && err.find("wrapped") != std::string::npos);
+    CHECK(!load_key(dir, k, err, wrong) && err.find("wrong") != std::string::npos);
+    CHECK(load_key(dir, k, err, secret) && k.id == made.id && k.secret);
+    PondKey k2;
+    CHECK(load_key(dir, k2, err, pass) && k2.id == made.id && !memcmp(k2.seal_pub, k.seal_pub, 32));
+    unsigned char sig[64];
+    CHECK(k2.sign("hello", sig));
+    /* the id inside says which Pond: one for another Pond doesn't open as this one */
+    std::string forged = text;
+    size_t at = forged.find(made.id);
+    CHECK(at != std::string::npos);
+    forged[at] = forged[at] == 'a' ? 'b' : 'a';
+    std::ofstream(dir + "/pond.key") << forged;
+    CHECK(!load_key(dir, k, err, secret));
+    std::ofstream(dir + "/pond.key") << text;
+    /* only the secret now, then plain again */
+    CHECK(rewrap_key(dir, pass, secret, err));
+    CHECK(!load_key(dir, k, err, pass) && load_key(dir, k, err, secret));
+    CHECK(rewrap_key(dir, secret, none, err) && !key_wrapped(dir));
+    CHECK(load_key(dir, k, err) && k.id == made.id);
+    /* where the secret comes from */
+    Unlock got;
+    std::ofstream(dir + "/secret") << "from a file, long enough\n";
+    CHECK(unlock_from_env(dir + "/secret", false, got, err) && got.secret == "from a file, long enough" && got.passphrase.empty());
+    setenv("POND_UNLOCK_SECRET", "from the environment, long", 1);
+    Unlock env;
+    CHECK(unlock_from_env("", false, env, err) && env.secret == "from the environment, long");
+    unsetenv("POND_UNLOCK_SECRET");
+    CHECK(!unlock_from_env(dir + "/missing", false, got, err));
+    std::filesystem::remove_all(dir);
+}
+
 int main()
 {
     sealing();
+    key_at_rest();
     /* ---- encodings (RFC 4648 test vectors) ---- */
     const unsigned char foobar[] = "foobar";
     CHECK(base32(foobar, 6) == "mzxw6ytboi");

@@ -30,6 +30,7 @@ struct Config {
     unsigned voice_port = 0;   /* UDP: voice and video in voice channels; load_config sets it to chat_port when not given */
     std::string address; /* host[:port] for invite links; "" = listen:port */
     std::string data_dir;
+    std::string unlock_secret_file; /* a file holding the secret pond.key is wrapped for (key.h); "" for none */
     unsigned threads = 0;       /* threads answering requests; 0 = one per CPU */
     int events_wait_ms = 25000; /* how long a request for events is held open */
     DbConfig db;

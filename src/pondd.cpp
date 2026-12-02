@@ -13,6 +13,7 @@
 #include <drogon/drogon.h>
 
 #include <cstdio>
+#include <unistd.h>
 #include <cstring>
 
 using namespace pond;
@@ -36,7 +37,9 @@ int main(int argc, char **argv)
     Config cfg;
     std::string err;
     PondKey key;
-    if (!load_config(path, cfg, err) || !load_key(cfg.data_dir, key, err) || !ensure_certificate(cfg.data_dir, err)) {
+    Unlock unlock; /* pond.key wrapped (key.h): its secret, or a passphrase typed at the terminal */
+    if (!load_config(path, cfg, err) || !unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err) ||
+        !load_key(cfg.data_dir, key, err, unlock) || !ensure_certificate(cfg.data_dir, err)) {
         fprintf(stderr, "pondd: %s\n", err.c_str());
         return 1;
     }
