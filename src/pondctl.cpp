@@ -18,6 +18,9 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <sstream>
+#include <termios.h>
+#include <unistd.h>
 #include <string>
 #include <vector>
 
@@ -29,6 +32,10 @@ static const char USAGE[] =
     "usage: pondctl [-c pond.yaml] <command>\n"
     "\n"
     "  init <name>                          make the key and the database tables, and name the Pond\n"
+    "  key                                  whether pond.key is wrapped, and the Pond's id\n"
+    "  key wrap [--secret-file <file>] [--passphrase]   keep pond.key wrapped for a container secret and/or a passphrase\n"
+    "  key unwrap                           keep pond.key as a plain hex line again\n"
+    "    the key stays the same either way: the Pond is the same Pond. Unlocking it to rewrap: as pondd does\n"
     "  info                                 the Pond's id, link address, certificate and counts\n"
     "  name <name> [--description <text>]\n"
     "  icon <picture file>|off             the Pond's icon: a PNG, JPEG, GIF or WebP of at most 1 MiB\n"
@@ -186,6 +193,78 @@ static bool confirm(const std::string &question)
     return !strcmp(line, "y\n") || !strcmp(line, "yes\n") || !strcmp(line, "Y\n");
 }
 
+/* what the terminal types, not shown */
+static std::string read_hidden(const char *prompt)
+{
+    fputs(prompt, stderr);
+    struct termios was, quiet;
+    bool tty = tcgetattr(0, &was) == 0;
+    if (tty) {
+        quiet = was;
+        quiet.c_lflag &= ~(tcflag_t)ECHO;
+        tcsetattr(0, TCSAFLUSH, &quiet);
+    }
+    std::string out;
+    int ch;
+    while ((ch = getchar()) != EOF && ch != '\n')
+        out += (char)ch;
+    if (tty)
+        tcsetattr(0, TCSAFLUSH, &was);
+    fputs("\n", stderr);
+    return out;
+}
+
+/* pondctl key ...: how pond.key is kept (key.h) */
+static int key_command(const Config &cfg, const Unlock &unlock, const std::vector<std::string> &args)
+{
+    std::string err, id;
+    if (args.empty()) {
+        bool wrapped = key_wrapped(cfg.data_dir, &id);
+        PondKey k;
+        if (!wrapped && !load_key(cfg.data_dir, k, err))
+            return die(err);
+        printf("id       %s\npond.key %s\n", wrapped ? id.c_str() : k.id.c_str(),
+               wrapped ? "wrapped: pondd needs its secret or passphrase to start" : "plain: anyone with a copy of the data folder has it");
+        return 0;
+    }
+    Unlock ways;
+    if (args[0] == "wrap") {
+        bool pass = false;
+        for (size_t i = 1; i < args.size(); i++) {
+            if (args[i] == "--secret-file" && i + 1 < args.size()) {
+                std::ifstream f(args[++i], std::ios::binary);
+                std::stringstream s;
+                s << f.rdbuf();
+                ways.secret = s.str();
+                while (!ways.secret.empty() && (ways.secret.back() == '\n' || ways.secret.back() == '\r'))
+                    ways.secret.pop_back();
+                if (!f)
+                    return die("cannot read " + args[i]);
+            } else if (args[i] == "--passphrase") {
+                pass = true;
+            } else {
+                return usage();
+            }
+        }
+        if (pass) {
+            std::string again;
+            ways.passphrase = read_hidden("new passphrase: ");
+            again = read_hidden("again: ");
+            if (ways.passphrase.empty() || ways.passphrase != again)
+                return die("the two passphrases differ, or are empty");
+        }
+        if (ways.secret.empty() && ways.passphrase.empty())
+            return die("say how to unlock it: --secret-file <file>, --passphrase, or both");
+    } else if (args[0] != "unwrap" || args.size() != 1) {
+        return usage();
+    }
+    if (!rewrap_key(cfg.data_dir, unlock, ways, err))
+        return die(err);
+    printf("%s\n", ways.secret.empty() && ways.passphrase.empty() ? "pond.key is plain again"
+                                                                  : "pond.key is wrapped: give pondd its secret or passphrase to start it");
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     std::string path = "pond.yaml";
@@ -208,13 +287,19 @@ int main(int argc, char **argv)
     args.erase(args.begin());
 
     trantor::Logger::setLogLevel(trantor::Logger::kWarn);
+    /* pond.key wrapped (key.h): unlocked as pondd unlocks it */
+    Unlock unlock;
+    if (cmd != "init" && !unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err))
+        return die(err);
+    if (cmd == "key")
+        return key_command(cfg, unlock, args);
     PondKey key;
     if (cmd == "init") {
         if (args.size() != 1)
             return usage();
         if (!create_key(cfg.data_dir, key, err) || !ensure_certificate(cfg.data_dir, err))
             return die(err);
-    } else if (!load_key(cfg.data_dir, key, err)) {
+    } else if (!load_key(cfg.data_dir, key, err, unlock)) {
         return die(err);
     }
 

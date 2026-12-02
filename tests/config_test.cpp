@@ -32,6 +32,8 @@ int main()
     /* nothing said: 443 for both */
     CHECK(load("", c, err) && c.chat_port == 443 && c.voice_port == 443 && c.notes.empty());
     CHECK(link_address(c) == "127.0.0.1");
+    CHECK(c.unlock_secret_file.empty());
+    CHECK(load("unlock_secret_file: /run/secrets/pond_unlock\n", c, err) && c.unlock_secret_file == "/run/secrets/pond_unlock");
 
     /* chat alone: voice follows it */
     CHECK(load("ports:\n  chat: 8443\n", c, err) && c.chat_port == 8443 && c.voice_port == 8443);
