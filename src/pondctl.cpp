@@ -37,6 +37,7 @@ static const char USAGE[] =
     "  key unwrap                           keep pond.key as a plain hex line again\n"
     "    the key stays the same either way: the Pond is the same Pond. Unlocking it to rewrap: as pondd does\n"
     "  key backup                           make the backup key, and show it once: replacing the Pond's key needs it\n"
+    "  key code                             the check code, for a member whose Puddle says this Pond can't prove itself\n"
     "  key replace                          a new key for this Pond (the same Pond), and a new backup key; asks for the backup key\n"
     "  info                                 the Pond's id, link address, certificate and counts\n"
     "  name <name> [--description <text>]\n"
@@ -229,6 +230,15 @@ static int key_command(const Config &cfg, const Unlock &unlock, const std::vecto
                wrapped ? "wrapped: pondd needs its secret or passphrase to start" : "plain: anyone with a copy of the data folder has it");
         printf("backup   %s\n", access((cfg.data_dir + "/pond.keys").c_str(), F_OK) == 0 ? "made: the key can be replaced (pondctl key replace)"
                                                                                            : "none: a stolen key can't be replaced (pondctl key backup)");
+        return 0;
+    }
+    if (args[0] == "code") { /* ezp2p/pond#59: which Pond, and the sealing key only it has */
+        PondKey k;
+        if (args.size() != 1)
+            return usage();
+        if (!load_key(cfg.data_dir, k, err, unlock))
+            return die(err);
+        printf("%s-%s\n", k.id.c_str(), base32(k.seal_pub, 32).c_str());
         return 0;
     }
     if (args[0] == "backup" || args[0] == "replace") {
