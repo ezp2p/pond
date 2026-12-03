@@ -88,6 +88,56 @@ static void sealing()
     CHECK(seal_answer(key, 202, "", sealed) && sealed.size() == SEAL_TAG && open_answer(key, 202, sealed, opened) && opened.empty());
 }
 
+/* Replacing the key (ezp2p/pond#58): the id stays; it needs the right backup key; wrapped stays wrapped; stopped halfway is fine. */
+static void key_replaced()
+{
+    char tmpl[] = "/tmp/pond-keys-XXXXXX";
+    std::string dir = mkdtemp(tmpl), err, b1, b2, b3;
+    auto slurp = [&](const char *name) {
+        std::ifstream f(dir + "/" + name);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    auto put = [&](const char *name, const std::string &text) { std::ofstream(dir + "/" + name) << text; };
+    PondKey made, k, was;
+    Unlock none, secret;
+    secret.secret = "a container secret, long enough";
+    CHECK(create_key(dir, made, err) && make_backup_key(b1) && make_backup_key(b2) && make_backup_key(b3) && b1.size() == 52 && b1 != b2);
+    CHECK(!replace_key(dir, none, b1, b2, err) && err.find("no backup key") != std::string::npos);
+    CHECK(!start_chain(dir, none, "nonsense", err));
+    CHECK(start_chain(dir, none, b1, err) && !start_chain(dir, none, b2, err));
+    CHECK(load_key(dir, was, err) && was.id == made.id && !was.chain.empty());
+    const std::string old_key = slurp("pond.key"), old_chain = slurp("pond.keys");
+    CHECK(!replace_key(dir, none, b2, b3, err) && slurp("pond.key") == old_key && slurp("pond.keys") == old_chain);
+    /* typed with capitals and spaces */
+    std::string typed;
+    for (size_t i = 0; i < b1.size(); i++)
+        typed += std::string(i && i % 4 == 0 ? " " : "") + (char)toupper((unsigned char)b1[i]);
+    CHECK(replace_key(dir, none, typed, b2, err));
+    CHECK(load_key(dir, k, err) && k.id == made.id && memcmp(k.pub, was.pub, 32) != 0 && memcmp(k.seal_pub, was.seal_pub, 32) != 0);
+    CHECK(k.chain.rfind(was.chain, 0) == 0 && k.chain.size() > was.chain.size());
+    CHECK(!replace_key(dir, none, b1, b3, err)); /* a used backup key is no good again */
+    /* wrapped: stays wrapped, and the same Pond */
+    CHECK(rewrap_key(dir, none, secret, err, 10) && replace_key(dir, secret, b2, b3, err, 10) && key_wrapped(dir));
+    std::string id;
+    CHECK(key_wrapped(dir, &id) && id == made.id && !load_key(dir, k, err) && load_key(dir, k, err, secret) && k.id == made.id);
+    /* stopped after the chain was written: the key waiting beside takes its place; before it: the old key stands */
+    const std::string new_key = slurp("pond.key"), new_chain = slurp("pond.keys");
+    put("pond.key", old_key), put("pond.key.next", new_key);
+    CHECK(load_key(dir, was, err, secret) && !memcmp(was.pub, k.pub, 32) && slurp("pond.key") == new_key && !std::ifstream(dir + "/pond.key.next"));
+    put("pond.key", old_key), put("pond.keys", old_chain), put("pond.key.next", new_key);
+    CHECK(load_key(dir, was, err, secret) && was.id == made.id && !memcmp(was.pub, made.pub, 32));
+    /* an old pond.key put back from a backup is said to be that, and a damaged chain is refused */
+    put("pond.keys", new_chain);
+    unlink((dir + "/pond.key.next").c_str());
+    CHECK(!load_key(dir, was, err) && err.find("old copy") != std::string::npos);
+    put("pond.key", new_key), put("pond.keys", new_chain.substr(0, new_chain.size() - 5));
+    CHECK(!load_key(dir, was, err, secret) && err.find("damaged") != std::string::npos);
+    /* pond.keys without pond.key: init doesn't quietly make a different Pond */
+    unlink((dir + "/pond.key").c_str());
+    CHECK(!create_key(dir, was, err));
+    std::filesystem::remove_all(dir);
+}
+
 /* pond.key kept wrapped (key.h): opened by its secret or passphrase, not without; the Pond the same Pond throughout; and back
  * to a plain line. */
 static void key_at_rest()
@@ -151,6 +201,7 @@ int main()
 {
     sealing();
     key_at_rest();
+    key_replaced();
     /* ---- encodings (RFC 4648 test vectors) ---- */
     const unsigned char foobar[] = "foobar";
     CHECK(base32(foobar, 6) == "mzxw6ytboi");

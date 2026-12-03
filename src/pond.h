@@ -63,9 +63,9 @@ constexpr int PROTOCOL = 14; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              * 14: editing and deleting messages, and the message log ("Editing and deleting messages"): a message's
                              *    `edited`, the events `message_edited` and `message_deleted`, the permissions manage_messages and
                              *    view_message_log, and the routes under /pond/v1/channels/{channel}/messages/{message} and .../log */
-constexpr std::array<const char *, 16> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+constexpr std::array<const char *, 17> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
-                                                "message_edits", "addresses"}; /* and "voice", when voice is on */
+                                                "message_edits", "addresses", "key_chain"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -265,6 +265,9 @@ public:
      * same list as before, or none, changes nothing. Their Puddles believe it as they believe everything the Pond says: by
      * the receipt on the answer. */
     Task<Outcome> announce_addresses(std::vector<std::string> list);
+    /* The Pond's key chain (key.h), told to members in `pond` as `keys` once it has one: an event when it isn't the one last
+     * told (ezp2p/pond#58). */
+    Task<Outcome> announce_keys();
     /* The link to give out for an invite: pond://<address>?invite=<token>&k=<the sealing key> */
     std::string invite_link(const std::string &token) const;
 

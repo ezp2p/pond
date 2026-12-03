@@ -942,7 +942,7 @@ components:
                 description: |
                   Optional parts this Pond has. `files`: members may send files (docs/design.md, "Files"). `roles`: operators
                   and administrators (docs/design.md, "Roles"). `receipts`: every answer to a member is signed
-                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `addresses`: `pond` may say where it is reached. Missing means none.
+                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `addresses`: `pond` may say where it is reached. `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
               pond: { $ref: "#/components/schemas/Pond" }
               me: { $ref: "#/components/schemas/Member" }
               offer:
@@ -988,11 +988,14 @@ components:
           description: Where the Pond is reached, the one to use first at the front; a list with a larger seq replaces it. Left out until the Pond has said
           required: [seq, list]
           properties: { seq: { type: integer }, list: { type: array, minItems: 1, maxItems: 8, items: { type: string } } }
-        id: { type: string, description: "52 characters of base32: base32(SHA-256(key))" }
+        id: { type: string, description: "52 characters of base32: base32(SHA-256(the first key))" }
         key:
           type: string
           pattern: "^[0-9a-f]{64}$"
-          description: The Pond's Ed25519 public key, hex (protocol 3), which signs its receipts. Its SHA-256 is the id.
+          description: The Pond's Ed25519 public key, hex (protocol 3), which signs its receipts. Its SHA-256 is the id, unless the key was replaced (`keys`).
+        keys:
+          type: string
+          description: The Pond's key chain (feature `key_chain`), one record per line (the protocol's part 05, "Replacing the key"). It ends in `key` and `seal_key`. Left out until the Pond has a backup key
         seal_key:
           type: string
           pattern: "^[0-9a-f]{64}$"

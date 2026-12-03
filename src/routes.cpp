@@ -3,6 +3,9 @@
 
 #include "encoding.h"
 #include "identity.h"
+
+#include <puddle_proto.h>
+
 #include "json.h"
 #include "seal.h"
 
@@ -516,7 +519,24 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
         std::string kid;
         unsigned char enc[32];
         Hpke hc;
-        if (!parse_seal_header(req->getHeader("x-puddle-seal"), kid, enc) || kid != sha256_hex(std::string_view((const char *)svc_.key().seal_pub, 32)) ||
+        const bool good = parse_seal_header(req->getHeader("x-puddle-seal"), kid, enc);
+        if (good && !stranger(k) && !svc_.key().chain.empty() && kid != sha256_hex(std::string_view((const char *)svc_.key().seal_pub, 32)) &&
+            pp_pond_chain_seal_kid(svc_.key().chain.data(), svc_.key().chain.size(), kid.c_str())) {
+            /* Sealed to a key this Pond had (ezp2p/pond#58): whoever missed it being replaced. The old key is gone, so what they
+             * said can't be read; their signature covers it as sent, so it is known that a member said it. They are given the
+             * chain, which proves itself, and ask again. Nothing in it is secret, and no stranger gets it. */
+            auto kept = co_await svc_.member_key(claimed.id, claimed.kid);
+            if (!kept || authenticate(header, method, target, sent, me,
+                                      [&](const std::string &, const std::string &, unsigned char out[32]) {
+                                          memcpy(out, kept->data(), 32);
+                                          return true;
+                                      },
+                                      replay_, now, sig) == Authn::REJECT)
+                co_return NOT_FOUND;
+            signing.nonce = sig.nonce;
+            co_return Answer{421, "{\"error\":\"key_changed\",\"keys\":" + jstr(svc_.key().chain) + "}"};
+        }
+        if (!good || kid != sha256_hex(std::string_view((const char *)svc_.key().seal_pub, 32)) ||
             !hpke_receiver(enc, svc_.key().seal_secret.get(), seal_info(claimed.id, me, claimed.nonce), hc) ||
             (!sent.empty() && !hpke_open(hc, seal_aad(method, target), sent, body)) || !answer_key(hc, signing.key))
             co_return NOT_FOUND; /* not sealed to us, for this request: a stranger learns nothing */
