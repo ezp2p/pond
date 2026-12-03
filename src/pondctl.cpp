@@ -339,6 +339,8 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
         printf("name         %s\nid           %s\nseal key     %s\naddress      %s\nmembers      %s\nchannels     %s\nmessages     %s\n",
                sync_wait(svc.setting("name")).c_str(), key.id.c_str(), hex(key.seal_pub, 32).c_str(), link_address(cfg).c_str(),
                text(r[0][0]).c_str(), text(r[0][1]).c_str(), text(r[0][2]).c_str());
+        for (size_t i = 1; i < cfg.addresses.size(); i++)
+            printf("also at      %s\n", cfg.addresses[i].c_str());
         return 0;
     }
     if (cmd == "name") {

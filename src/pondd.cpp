@@ -61,7 +61,8 @@ int main(int argc, char **argv)
     if (cfg.voice.on && Voice::built()) {
         VoiceSettings vs;
         vs.port = cfg.voice_port;
-        vs.bind = cfg.listen == "0.0.0.0" || cfg.listen == "::" ? "" : cfg.listen;
+        /* one address is bound alone; with several, every interface */
+        vs.bind = cfg.listen.size() > 1 || cfg.listen[0] == "0.0.0.0" || cfg.listen[0] == "::" ? "" : cfg.listen[0];
         vs.max_in_channel = cfg.voice.max_in_channel;
         voice = std::make_unique<Voice>(svc, vs, app().getLoop());
         svc.voice_on = true;
@@ -82,9 +83,10 @@ int main(int argc, char **argv)
         svc.stop(); /* answers everyone waiting for events, then gives the answers a moment to go out */
         app().getLoop()->runAfter(0.3, [] { app().quit(); });
     };
+    for (const std::string &l : cfg.listen)
+        app().addListener(l, (uint16_t)cfg.chat_port, true, cert, cfg.data_dir + "/key.pem");
     app()
         .setLogLevel(trantor::Logger::kInfo)
-        .addListener(cfg.listen, (uint16_t)cfg.chat_port, true, cert, cfg.data_dir + "/key.pem")
         .setThreadNum(cfg.threads)
         .enableServerHeader(false)
         .setClientMaxBodySize(2 << 20) /* a chunk of a file and its headers; the routes refuse more than each takes, with a 404 */
@@ -94,13 +96,21 @@ int main(int argc, char **argv)
         .setIntSignalHandler(stop);
     app().getLoop()->queueInLoop([&] {
         svc.watch();
+        async_run([&svc, &cfg]() -> Task<> { /* members hear of a new address (ezp2p/pond#56) */
+            const Outcome o = co_await svc.announce_addresses(cfg.addresses);
+            if (!o.empty())
+                LOG_ERROR << "the Pond's addresses could not be announced: " << o;
+        });
         if (voice) {
             voice->start();
             LOG_INFO << "voice port: " << cfg.voice_port << " (UDP, voice and video)";
         }
         for (const std::string &n : cfg.notes)
             LOG_WARN << n;
-        LOG_INFO << "Pond " << key.id << " listening on " << cfg.listen << ", chat port: " << cfg.chat_port << " (TCP)";
+        std::string on;
+        for (const std::string &l : cfg.listen)
+            on += (on.empty() ? "" : ", ") + l;
+        LOG_INFO << "Pond " << key.id << " listening on " << on << ", chat port: " << cfg.chat_port << " (TCP)";
     });
     app().run();
     return 0;

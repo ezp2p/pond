@@ -389,6 +389,48 @@ int main()
     CHECK(ben.post(msgs + "/send", "{\"body\":\"after the restart\"}") == 200);
     CHECK(until([&] { return has(ann.get(msgs), "after the restart"); }, 70000)); /* a follower backs off up to 60 s */
 
+    /* ---- the Pond moves (ezp2p/pond#57, #56): it listens at two addresses and says which to use first; its members' Puddles go
+     * there once it has answered there with its key. Skipped with a puddled from before this. ---- */
+    {
+        const std::string a1 = "127.0.0.1:" + std::to_string(pond.port), a2 = "127.0.0.2:" + std::to_string(pond.port);
+        const std::string both = "[127.0.0.1, 127.0.0.2]";
+        auto at = [&](Node &n, const std::string &a) { return has(n.get("/api/v1/ponds"), "pond://" + a) || has(n.get("/api/v1/ponds"), "\"address\":\"" + a); };
+        auto connected = [&](Node &n) { return has(n.get("/api/v1/ponds"), "\"status\":\"connected\""); };
+        CHECK(at(ann, a1));
+        ben.down(); /* misses the news */
+        pond.down();
+        pond.write_conf(both, "[\"" + a2 + "\", \"" + a1 + "\"]");
+        CHECK(pond.up());
+        CHECK(until([&] { return at(ann, a2) && connected(ann); }, 70000));
+        CHECK(ben.up());
+        CHECK(until([&] { return at(ben, a2) && connected(ben); }, 70000)); /* found it at the old address, and moved */
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"at the new address\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "at the new address"); }));
+        /* told of one where nothing is, then of one where something else answers: they stay where the Pond is */
+        for (const std::string &wrong : {std::string("127.0.0.1:1"), "127.0.0.1:" + std::to_string(ann.port)}) {
+            pond.down();
+            pond.write_conf(both, "[\"" + wrong + "\", \"" + a2 + "\"]");
+            CHECK(pond.up());
+            CHECK(until([&] { return connected(ann) && connected(ben); }, 70000));
+            CHECK(ann.post(msgs + "/send", "{\"body\":\"still here " + wrong + "\"}") == 200);
+            CHECK(until([&] { return has(ben.get(msgs), "still here " + wrong); }));
+            CHECK(at(ann, a2) && at(ben, a2));
+        }
+        /* the address in use goes, the other one it told them of still works: they go back to it */
+        pond.down();
+        pond.write_conf(both, "[\"" + a2 + "\", \"" + a1 + "\"]");
+        CHECK(pond.up());
+        CHECK(until([&] { return connected(ann) && connected(ben); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"told again\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "told again"); }));
+        pond.down();
+        pond.write_conf("127.0.0.1", "\"" + a1 + "\"");
+        CHECK(pond.up());
+        CHECK(until([&] { return at(ann, a1) && connected(ann) && at(ben, a1) && connected(ben); }, 140000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"and back\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "and back"); }));
+    }
+
     /* ---- receipts and sealing (the Puddle Protocol, spec/05 and spec/09): someone else at the Pond's address can't pass for
      * it, nor read what is sent there ---- */
     /* another key and another certificate, as someone who had taken over the address would have; even the same database */

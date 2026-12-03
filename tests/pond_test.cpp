@@ -1226,6 +1226,38 @@ int main()
         CHECK(pond.call(&dan, "POST", PG + SP + "/delete").status == 204);
     }
 
+    /* ---- its addresses (ezp2p/pond#56): said once there are some, with a larger seq only when they change ---- */
+    {
+        a = pond.call(&ann, "GET", "/pond/v1/info");
+        CHECK(has(a.body, "\"message_edits\",\"addresses\"") && !has(a.body, "\"addresses\":{")); /* the feature, but none named yet */
+        auto again = [&](const std::string &address) {
+            pond.down();
+            pond.write_conf("127.0.0.1", address);
+            CHECK(pond.up());
+        };
+        auto said = [&] {
+            const std::string b = pond.call(&ann, "GET", "/pond/v1/info").body;
+            const size_t i = b.find("\"addresses\":{");
+            return i == std::string::npos ? std::string() : b.substr(i + 12, b.find('}', i) - i - 11);
+        };
+        const int64_t before = num_of(a.body, "cursor");
+        again("new.example.org");
+        CHECK(until([&] { return has(said(), "[\"new.example.org\"]"); }));
+        const std::string one = said();
+        a = pond.call(&ann, "GET", "/pond/v1/events?after=" + std::to_string(before));
+        CHECK(has(a.body, "\"kind\":\"pond\"") && has(a.body, "new.example.org"));
+        again("[new.example.org]"); /* the same */
+        CHECK(pond.call(&ann, "GET", "/pond/v1/info").status == 200);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        CHECK(said() == one);
+        again("[newer.example.org, new.example.org]");
+        CHECK(until([&] { return has(said(), "[\"newer.example.org\",\"new.example.org\"]"); }));
+        CHECK(num_of(said(), "seq") > num_of(one, "seq"));
+        std::string inv;
+        CHECK(pond.ctl("invite create 2>/dev/null", &inv) == 0 && has(inv, "pond://newer.example.org?"));
+        CHECK(pond.ctl("info", &inv) == 0 && has(inv, "also at      new.example.org"));
+    }
+
     /* ---- what nobody may ask ---- */
     CHECK(pond.call(&ann, "GET", "/pond/v1/nothing").status == 404);
     CHECK(pond.call(&ann, "POST", "/pond/v1/info").status == 404);

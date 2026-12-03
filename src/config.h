@@ -24,11 +24,14 @@ struct VoiceConfig {
 };
 
 struct Config {
-    std::string listen = "0.0.0.0";
+    std::vector<std::string> listen{"0.0.0.0"}; /* `listen`: one IP address, or a list */
     /* ports: chat and voice, the same number on two protocols unless said (docs/design.md, "pond.yaml") */
     unsigned chat_port = 443;  /* TCP: HTTPS, everything but voice (joining, channels, messages, files) */
     unsigned voice_port = 0;   /* UDP: voice and video in voice channels; load_config sets it to chat_port when not given */
-    std::string address; /* host[:port] for invite links; "" = listen:port */
+    /* `address`: host[:port], one or a list (ezp2p/pond#57): how people reach this Pond. The first is what invite links say, and
+     * where members' Puddles move to; the others work too (an old address, during a move). Empty: invite links say listen:port,
+     * and members are told nothing. */
+    std::vector<std::string> addresses;
     std::string data_dir;
     std::string unlock_secret_file; /* a file holding the secret pond.key is wrapped for (key.h); "" for none */
     unsigned threads = 0;       /* threads answering requests; 0 = one per CPU */
@@ -43,7 +46,9 @@ struct Config {
 /* Read `path`. false with the reason in `err`. Unknown keys are an error, so a typo is not silently ignored. */
 bool load_config(const std::string &path, Config &out, std::string &err);
 
-/* The address invite links carry: `address`, or listen:port when that is a real address. */
+constexpr size_t ADDRESSES_MAX = 8; /* of each */
+
+/* The address invite links carry: the first `address`, or listen:port when that is a real address. */
 std::string link_address(const Config &c);
 
 } // namespace pond

@@ -35,6 +35,18 @@ int main()
     CHECK(c.unlock_secret_file.empty());
     CHECK(load("unlock_secret_file: /run/secrets/pond_unlock\n", c, err) && c.unlock_secret_file == "/run/secrets/pond_unlock");
 
+    /* where it listens and is reached: one, or a list (ezp2p/pond#57) */
+    CHECK(load("", c, err) && c.listen == std::vector<std::string>{"0.0.0.0"} && c.addresses.empty());
+    CHECK(load("listen: 192.0.2.1\naddress: a.example.org:8443\n", c, err) && c.listen.size() == 1 && c.addresses.size() == 1 &&
+          link_address(c) == "a.example.org:8443");
+    CHECK(load("listen: [192.0.2.1, '2001:db8::1']\naddress: [new.example.org, old.example.org]\n", c, err) && c.listen.size() == 2 &&
+          c.listen[1] == "2001:db8::1" && c.addresses.size() == 2 && link_address(c) == "new.example.org");
+    CHECK(load("address: ''\n", c, err) && c.addresses.empty() && link_address(c) == "127.0.0.1");
+    CHECK(!load("address: []\n", c, err) && !load("listen: []\n", c, err) && !load("listen: ''\n", c, err));
+    CHECK(!load("address: [a.example.org, a.example.org]\n", c, err) && err.find("twice") != std::string::npos);
+    CHECK(!load("address: [a.example.org, 'b example']\n", c, err) && !load("address: 'https://a.example.org'\n", c, err));
+    CHECK(!load("address: [a, b, c, d, e, f, g, h, i]\n", c, err));
+
     /* chat alone: voice follows it */
     CHECK(load("ports:\n  chat: 8443\n", c, err) && c.chat_port == 8443 && c.voice_port == 8443);
     CHECK(link_address(c) == "127.0.0.1:8443");
