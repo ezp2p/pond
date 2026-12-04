@@ -33,7 +33,7 @@ constexpr int UNKNOWN = -1; /* the status of an answer that must look like a pat
 static const Answer NOT_FOUND = {UNKNOWN, ""};
 
 enum Kind {
-    JOIN, KEYS, INFO, HISTORY, SEND, EVENTS, MEMBERS, PROFILE, LEAVE, FILE_BEGIN, FILE_PUT, FILE_HASHES, FILE_GET, ROLE_ANSWER,
+    JOIN, KEYS, UNLOCK_STATE, UNLOCK_KEY, INFO, HISTORY, SEND, EVENTS, MEMBERS, PROFILE, LEAVE, FILE_BEGIN, FILE_PUT, FILE_HASHES, FILE_GET, ROLE_ANSWER,
     VOICE_JOIN, VOICE_STATE, VOICE_WATCH, VOICE_LEAVE, PICTURE_PUT, PICTURE_GET, MEMBER_CHAIN, DM_SEND, DM_SETTINGS, DM_PIECE_GET,
     DM_PIECE_PUT, PAGE_GET, ROLE_COLOR, APPLY, PAGE_PICK_ROLES, PAGE_EVENT_GOING, SHOP_BUY, ORDERS, VOICE_MODERATE,
     ADMIN_POND, ADMIN_ICON, ADMIN_CHANNEL_CREATE, ADMIN_CHANNEL_EDIT, ADMIN_CHANNEL_DELETE, ADMIN_REMOVE, ADMIN_BAN, ADMIN_BANS, ADMIN_UNBAN,
@@ -286,6 +286,8 @@ static Kind route_of(const std::string &method, std::string_view p, int64_t &cha
         return NONE;
     }
     if (post && p == "keys") return KEYS;
+    if (get && p == "unlock") return UNLOCK_STATE;
+    if (post && p == "unlock") return UNLOCK_KEY;
     if (get && p == "info") return INFO;
     if (get && p == "events") return EVENTS;
     if (get && p == "members") return MEMBERS;
@@ -364,7 +366,7 @@ static Kind route_of(const std::string &method, std::string_view p, int64_t &cha
 /* Routes whose body is a JSON object. FILE_PUT's is a chunk's bytes, and PICTURE_PUT's a picture's. */
 static bool takes_body(Kind k)
 {
-    return k == JOIN || k == KEYS || k == SEND || k == MESSAGE_EDIT || k == PROFILE || k == DM_SEND || k == DM_SETTINGS || k == FILE_BEGIN || k == ROLE_ANSWER || k == ADMIN_POND || k == ADMIN_ICON || k == ADMIN_INVITE_CREATE || k == ADMIN_MUTE ||
+    return k == JOIN || k == KEYS || k == UNLOCK_KEY || k == SEND || k == MESSAGE_EDIT || k == PROFILE || k == DM_SEND || k == DM_SETTINGS || k == FILE_BEGIN || k == ROLE_ANSWER || k == ADMIN_POND || k == ADMIN_ICON || k == ADMIN_INVITE_CREATE || k == ADMIN_MUTE ||
            k == ADMIN_ROLE_CREATE || k == ADMIN_ROLE_EDIT || k == ADMIN_MEMBER_ROLES || k == ADMIN_CHANNEL_ROLES || k == ADMIN_CHANNEL_ORDER || k == ADMIN_ROLE_ORDER || k == ADMIN_BANNER || k == ADMIN_PAGE_CREATE || k == ADMIN_PAGE_EDIT || k == ADMIN_PAGE_ORDER || k == ADMIN_ROLE_COLORS || k == ROLE_COLOR ||
            k == ADMIN_CHANNEL_CREATE || k == ADMIN_CHANNEL_EDIT || k == ADMIN_BAN || k == VOICE_JOIN || k == VOICE_STATE ||
            k == VOICE_WATCH || k == APPLY || k == PAGE_PICK_ROLES || k == PAGE_EVENT_GOING || k == SHOP_BUY || k == VOICE_MODERATE ||
@@ -715,6 +717,14 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
         if (!body_profile(body, json, profile))
             co_return fail(400, "bad_profile");
         co_return co_await svc_.set_profile(sender, profile);
+    }
+    case UNLOCK_STATE:
+        co_return co_await svc_.unlock_state(sender);
+    case UNLOCK_KEY: {
+        std::string key;
+        if (!get_string(json, "key", key))
+            co_return fail(400, "bad_request");
+        co_return co_await svc_.unlock_key(sender, key);
     }
     case LEAVE:
         co_return co_await svc_.leave(sender);

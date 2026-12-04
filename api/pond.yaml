@@ -513,6 +513,21 @@ paths:
       responses:
         "204": { description: Changed }
         "400": { $ref: "#/components/responses/Error" }
+  /pond/v1/unlock:
+    get:
+      summary: Whether the member's Puddle may unlock this Pond when it starts locked (feature `unlock`)
+      description: |
+        `no`; `allowed`: an operator the admin allowed (`pondctl key allow`), whose Puddle has given no key; `set`: it has.
+        A locked Pond answers only `/unlock/v1`, which is neither signed nor sealed (the wiki's protocol/unlock).
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { type: object, properties: { unlock: { enum: ["no", allowed, set] } } } } } }
+    post:
+      summary: Give the key the member's Puddle made and keeps, which unlocks this Pond from now on
+      requestBody: { content: { application/json: { schema: { type: object, required: [key], properties: { key: { type: string, pattern: "^[0-9a-f]{64}$" } } } } } }
+      responses:
+        "204": { description: Kept }
+        "400": { description: "`bad_request`" }
+        "409": { description: "`not_allowed`" }
   /pond/v1/leave:
     post:
       summary: Stop being a member
@@ -942,7 +957,7 @@ components:
                 description: |
                   Optional parts this Pond has. `files`: members may send files (docs/design.md, "Files"). `roles`: operators
                   and administrators (docs/design.md, "Roles"). `receipts`: every answer to a member is signed
-                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `addresses`: `pond` may say where it is reached. `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
+                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `addresses`: `pond` may say where it is reached. `unlock`: `/pond/v1/unlock` ("A locked Pond"). `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
               pond: { $ref: "#/components/schemas/Pond" }
               me: { $ref: "#/components/schemas/Member" }
               offer:

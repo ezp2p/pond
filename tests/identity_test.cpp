@@ -148,6 +148,9 @@ static void key_at_rest()
     PondKey made, k;
     CHECK(create_key(dir, made, err));
     CHECK(!key_wrapped(dir));
+    std::string plain;
+    std::getline(std::ifstream(dir + "/pond.key") >> std::ws, plain);
+    CHECK(plain.size() == 64);
     Unlock none, secret, pass, both, wrong;
     secret.secret = "a container secret, long enough";
     pass.passphrase = "correct horse";
@@ -162,7 +165,7 @@ static void key_at_rest()
     CHECK(key_wrapped(dir, &id) && id == made.id);
     std::ifstream f(dir + "/pond.key");
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    CHECK(text.find(hex(made.pub, 32)) == std::string::npos && text.find("\"kind\":\"secret\"") != std::string::npos);
+    CHECK(text.find(plain.substr(0, 64)) == std::string::npos && text.find("\"kind\":\"secret\"") != std::string::npos);
     struct stat sb;
     CHECK(stat((dir + "/pond.key").c_str(), &sb) == 0 && (sb.st_mode & 077) == 0);
     CHECK(!load_key(dir, k, err) && err.find("wrapped") != std::string::npos);
@@ -197,8 +200,70 @@ static void key_at_rest()
     std::filesystem::remove_all(dir);
 }
 
+/* A locked Pond's key (ezp2p/pond#60): it proves itself without being opened; a member's Puddle's key opens it once allowed. */
+static void key_locked()
+{
+    char tmpl[] = "/tmp/pond-key-XXXXXX";
+    std::string dir = mkdtemp(tmpl), err, kind, kw;
+    PondKey made, k;
+    LockedKey lk;
+    Unlock none, secret, other;
+    secret.secret = "a container secret, long enough";
+    other.secret = "another secret, long enough too";
+    CHECK(create_key(dir, made, err));
+    CHECK(!read_locked(dir, lk, err) && !allow_unlock(dir, std::string(52, 'a'), true, err)); /* plain: never locked */
+    CHECK(rewrap_key(dir, none, secret, err) && read_locked(dir, lk, err));
+    CHECK(lk.id == made.id && !memcmp(lk.pub, made.pub, 32) && lk.kid.size() == 32 && lk.chain.empty());
+    CHECK(wrapping_key(dir, secret, kind, kw, err) && kind == "secret" && kw.size() == 32 && !wrapping_key(dir, other, kind, kw, err));
+    Unlock by;
+    CHECK(wrapping_key(dir, secret, by.kind, by.kw, err) && load_key(dir, k, err, by) && k.id == made.id && k.opened_by.empty());
+    /* a Puddle's */
+    const std::string ann(52, 'a'), ben(52, 'b');
+    unsigned char mine[32];
+    CHECK(random_bytes(mine, 32));
+    CHECK(load_key(dir, k, err, secret) && !set_unlocker(dir, k, ann, mine, err)); /* not allowed */
+    CHECK(allow_unlock(dir, ann, true, err) && allow_unlock(dir, ben, true, err) && allow_unlock(dir, ben, false, err));
+    CHECK(unlockers(dir).size() == 1 && !unlockers(dir)[ann]);
+    CHECK(set_unlocker(dir, k, ann, mine, err) && !set_unlocker(dir, k, ben, mine, err) && unlockers(dir)[ann]);
+    Unlock puddle, wrong;
+    puddle.kind = wrong.kind = "puddle";
+    puddle.kw.assign((const char *)mine, 32);
+    wrong.kw.assign(32, 'x');
+    PondKey k2;
+    CHECK(load_key(dir, k2, err, puddle) && k2.id == made.id && k2.opened_by == ann && !load_key(dir, k2, err, wrong));
+    wrong.kind = "secret", wrong.kw = puddle.kw; /* only as the kind it is */
+    CHECK(!load_key(dir, k2, err, wrong));
+    /* wrapped for something else: they still open it. The key replaced: allowed, but to be set up again. */
+    CHECK(rewrap_key(dir, secret, other, err) && load_key(dir, k2, err, puddle));
+    std::string b1, b2;
+    CHECK(make_backup_key(b1) && make_backup_key(b2) && start_chain(dir, other, b1, err) && replace_key(dir, other, b1, b2, err));
+    CHECK(!load_key(dir, k2, err, puddle) && unlockers(dir).count(ann) && !unlockers(dir)[ann]);
+    CHECK(!set_unlocker(dir, k, ann, mine, err)); /* a pondd with the old key can't put the old seed there */
+    LockedKey now;
+    CHECK(read_locked(dir, now, err) && now.id == made.id && now.kid != lk.kid && !now.chain.empty());
+    /* stopped halfway through replacing: the certificate says which key is the one, and it is finished without opening it */
+    std::filesystem::copy_file(dir + "/pond.key", dir + "/pond.key.next");
+    CHECK(load_key(dir, k, err, other));
+    std::ifstream f(dir + "/pond.key");
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()), old = text;
+    old.replace(old.find(hex(k.pub, 32)), 64, hex(made.pub, 32));
+    std::ofstream(dir + "/pond.key") << old;
+    LockedKey again;
+    CHECK(read_locked(dir, again, err) && again.kid == now.kid && !std::filesystem::exists(dir + "/pond.key.next"));
+    /* from before this: no unlock key, until it is started opened once */
+    size_t u = text.find("\"unlock\":{");
+    CHECK(u != std::string::npos);
+    std::string before = text;
+    before.replace(u, 10, "\"unlocx\":{");
+    before.replace(u, 8, "\"unlocx\"");
+    std::ofstream(dir + "/pond.key") << before;
+    CHECK(!read_locked(dir, again, err) && load_key(dir, k, err, other) && ensure_unlock_key(dir, k, err) && read_locked(dir, again, err));
+    std::filesystem::remove_all(dir);
+}
+
 int main()
 {
+    key_locked();
     sealing();
     key_at_rest();
     key_replaced();

@@ -5,6 +5,7 @@
 #include "crash.h"
 #include "db.h"
 #include "key.h"
+#include "locked.h"
 #include "pond.h"
 #include "routes.h"
 #include "tls.h"
@@ -12,7 +13,11 @@
 
 #include <drogon/drogon.h>
 
+#include <drogon/orm/Exception.h>
+
+#include <atomic>
 #include <cstdio>
+#include <memory>
 #include <unistd.h>
 #include <cstring>
 
@@ -38,8 +43,13 @@ int main(int argc, char **argv)
     std::string err;
     PondKey key;
     Unlock unlock; /* pond.key wrapped (key.h): its secret, or a passphrase typed at the terminal */
-    if (!load_config(path, cfg, err) || !unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err) ||
-        !load_key(cfg.data_dir, key, err, unlock) || !ensure_certificate(cfg.data_dir, err)) {
+    if (!load_config(path, cfg, err) || !unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err)) {
+        fprintf(stderr, "pondd: %s\n", err.c_str());
+        return 1;
+    }
+    /* wrapped, and nothing given to open it: wait for someone who can (locked.h). What was given and doesn't open it is a mistake. */
+    const bool wait = key_wrapped(cfg.data_dir) && unlock.secret.empty() && unlock.passphrase.empty();
+    if ((!wait && !load_key(cfg.data_dir, key, err, unlock)) || !ensure_certificate(cfg.data_dir, err)) {
         fprintf(stderr, "pondd: %s\n", err.c_str());
         return 1;
     }
@@ -48,39 +58,95 @@ int main(int argc, char **argv)
         fprintf(stderr, "pondd: %s\n", err.c_str());
         return 1;
     }
-
-    Service svc(db, key, cfg.data_dir, app().getLoop());
-    svc.wait_ms = cfg.events_wait_ms;
-    svc.link_address = link_address(cfg); /* what the invites made from the app say */
-    svc.shop_settings.stripe_api = cfg.stripe_api;
     /* TLS only carries what members and the Pond say to each other, sealed (spec/09): any certificate will do, the Pond's own
      * or a reverse proxy's in front of it, and nothing depends on which. */
     std::string cert = cfg.data_dir + "/cert.pem";
-    /* voice channels (docs/voice.md): one UDP port, ports.voice */
+
+    /* The Pond itself, once its key is open */
+    std::unique_ptr<Service> svc;
     std::unique_ptr<Voice> voice;
-    if (cfg.voice.on && Voice::built()) {
-        VoiceSettings vs;
-        vs.port = cfg.voice_port;
-        /* one address is bound alone; with several, every interface */
-        vs.bind = cfg.listen.size() > 1 || cfg.listen[0] == "0.0.0.0" || cfg.listen[0] == "::" ? "" : cfg.listen[0];
-        vs.max_in_channel = cfg.voice.max_in_channel;
-        voice = std::make_unique<Voice>(svc, vs, app().getLoop());
-        svc.voice_on = true;
-        svc.voice_now = [v = voice.get()](const std::set<int64_t> &hidden) { return v->now_json(hidden); };
+    std::unique_ptr<Routes> made;
+    std::atomic<Routes *> routes{nullptr}; /* null while locked */
+    bool stopping = false;                 /* main loop only */
+    auto begin = [&](PondKey k) {
+        if (stopping)
+            return;
+        std::string why;
+        if (!ensure_unlock_key(cfg.data_dir, k, why))
+            LOG_ERROR << "pond.key has no unlock key: " << why;
+        svc = std::make_unique<Service>(db, std::move(k), cfg.data_dir, app().getLoop());
+        svc->wait_ms = cfg.events_wait_ms;
+        svc->link_address = link_address(cfg); /* what the invites made from the app say */
+        svc->shop_settings.stripe_api = cfg.stripe_api;
+        /* voice channels (docs/voice.md): one UDP port, ports.voice */
+        if (cfg.voice.on && Voice::built()) {
+            VoiceSettings vs;
+            vs.port = cfg.voice_port;
+            /* one address is bound alone; with several, every interface */
+            vs.bind = cfg.listen.size() > 1 || cfg.listen[0] == "0.0.0.0" || cfg.listen[0] == "::" ? "" : cfg.listen[0];
+            vs.max_in_channel = cfg.voice.max_in_channel;
+            voice = std::make_unique<Voice>(*svc, vs, app().getLoop());
+            svc->voice_on = true;
+            svc->voice_now = [v = voice.get()](const std::set<int64_t> &hidden) { return v->now_json(hidden); };
+        }
+        made = std::make_unique<Routes>(*svc, voice.get());
+        svc->watch();
+        async_run([&svc, &cfg, &db]() -> Task<> { /* members hear of a new address (ezp2p/pond#56) */
+            const Outcome o = co_await svc->announce_addresses(cfg.addresses);
+            if (!o.empty())
+                LOG_ERROR << "the Pond's addresses could not be announced: " << o;
+            const Outcome k = co_await svc->announce_keys(); /* and of its keys (ezp2p/pond#58) */
+            if (!k.empty())
+                LOG_ERROR << "the Pond's keys could not be announced: " << k;
+            try { /* who is no longer an operator can't unlock it any more (ezp2p/pond#60) */
+                for (const auto &[member, given] : unlockers(cfg.data_dir)) {
+                    std::string why;
+                    auto r = co_await db->execSqlCoro("SELECT 1 FROM members WHERE id = ? AND role = 'operator' AND left_ms IS NULL", member);
+                    if (r.empty() && !allow_unlock(cfg.data_dir, member, false, why))
+                        LOG_ERROR << member << "'s Puddle could not be taken out of pond.key: " << why;
+                }
+            } catch (const drogon::orm::DrogonDbException &e) {
+                LOG_ERROR << "database: " << e.base().what();
+            }
+        });
+        if (voice) {
+            voice->start();
+            LOG_INFO << "voice port: " << cfg.voice_port << " (UDP, voice and video)";
+        }
+        routes = made.get();
+        LOG_INFO << "Pond " << svc->key().id << " is open";
+    };
+    std::unique_ptr<Locked> locked;
+    if (wait) {
+        locked = std::make_unique<Locked>(cfg.data_dir, db, [&begin](PondKey k) {
+            app().getLoop()->queueInLoop([&begin, k = std::move(k)]() mutable { begin(std::move(k)); });
+        });
+        if (!locked->start(err)) {
+            fprintf(stderr, "pondd: pond.key is wrapped and nothing was given to open it. %s\n", err.c_str());
+            return 1;
+        }
     }
-    Routes routes(svc, voice.get());
     /* every request goes to the routes, whatever its path and method, so that nothing is answered differently from an
      * unknown path (no 405s) */
     app().registerHandlerViaRegex(
-        "/.*", [&routes](HttpRequestPtr req) -> Task<HttpResponsePtr> { co_return co_await routes.handle(std::move(req)); },
+        "/.*",
+        [&routes, &locked](HttpRequestPtr req) -> Task<HttpResponsePtr> {
+            if (Routes *r = routes.load()) /* if, not ?: (docs/design.md, "Coroutines") */
+                co_return co_await r->handle(std::move(req));
+            if (locked)
+                co_return co_await locked->handle(std::move(req));
+            co_return Routes::not_found(); /* not begun yet */
+        },
         {Get, Post, Put, Delete, Patch, Options, Head});
     app().setCustom404Page(Routes::not_found(), false);
 
-    auto stop = [&svc, &voice] {
+    auto stop = [&] {
         LOG_INFO << "stopping";
+        stopping = true;
         if (voice)
             voice->stop(); /* every voice connection closed */
-        svc.stop(); /* answers everyone waiting for events, then gives the answers a moment to go out */
+        if (svc)
+            svc->stop(); /* answers everyone waiting for events, then gives the answers a moment to go out */
         app().getLoop()->runAfter(0.3, [] { app().quit(); });
     };
     for (const std::string &l : cfg.listen)
@@ -95,25 +161,16 @@ int main(int argc, char **argv)
         .setTermSignalHandler(stop)
         .setIntSignalHandler(stop);
     app().getLoop()->queueInLoop([&] {
-        svc.watch();
-        async_run([&svc, &cfg]() -> Task<> { /* members hear of a new address (ezp2p/pond#56) */
-            const Outcome o = co_await svc.announce_addresses(cfg.addresses);
-            if (!o.empty())
-                LOG_ERROR << "the Pond's addresses could not be announced: " << o;
-            const Outcome k = co_await svc.announce_keys(); /* and of its keys (ezp2p/pond#58) */
-            if (!k.empty())
-                LOG_ERROR << "the Pond's keys could not be announced: " << k;
-        });
-        if (voice) {
-            voice->start();
-            LOG_INFO << "voice port: " << cfg.voice_port << " (UDP, voice and video)";
-        }
+        if (!locked)
+            begin(std::move(key));
         for (const std::string &n : cfg.notes)
             LOG_WARN << n;
         std::string on;
         for (const std::string &l : cfg.listen)
             on += (on.empty() ? "" : ", ") + l;
-        LOG_INFO << "Pond " << key.id << " listening on " << on << ", chat port: " << cfg.chat_port << " (TCP)";
+        LOG_INFO << "Pond " << (locked ? locked->id() : svc->key().id) << " listening on " << on << ", chat port: " << cfg.chat_port << " (TCP)";
+        if (locked)
+            LOG_WARN << "pond.key is locked: waiting for `pondctl unlock`, or for an operator's Puddle";
     });
     app().run();
     return 0;

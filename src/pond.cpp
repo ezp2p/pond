@@ -69,7 +69,7 @@ static Outcome refused(const DrogonDbException &e)
 }
 
 Service::Service(DbPtr db, PondKey key, std::string data_dir, trantor::EventLoop *timers)
-    : db_(std::move(db)), key_(std::move(key)), files_dir_(data_dir + "/files"), pictures_dir_(data_dir + "/pictures"), timers_(timers)
+    : db_(std::move(db)), key_(std::move(key)), data_dir_(data_dir), files_dir_(data_dir + "/files"), pictures_dir_(data_dir + "/pictures"), timers_(timers)
 {
 }
 
