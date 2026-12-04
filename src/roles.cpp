@@ -8,6 +8,8 @@
 #include "json.h"
 #include "text.h"
 
+#include <openssl/crypto.h>
+#include <trantor/utils/Logger.h>
 #include <drogon/orm/Exception.h>
 #include <trantor/utils/Logger.h>
 
@@ -50,6 +52,36 @@ Task<Role> Service::role(std::string member)
 {
     Result r = co_await db_->execSqlCoro("SELECT role FROM members WHERE id = ? AND left_ms IS NULL", member);
     co_return r.empty() ? Role::MEMBER : role_of_name(text(r[0][0])).value_or(Role::MEMBER);
+}
+
+Task<Answer> Service::unlock_state(std::string member)
+{
+    const char *state = "no";
+    if (co_await role(member) == Role::OPERATOR) {
+        const auto all = unlockers(data_dir_);
+        const auto it = all.find(member);
+        state = it == all.end() ? "no" : it->second ? "set" : "allowed";
+    }
+    co_return Answer{200, std::string("{\"unlock\":\"") + state + "\"}"};
+}
+
+Task<Answer> Service::unlock_key(std::string member, std::string key_hex)
+{
+    unsigned char kw[32];
+    std::string err;
+    if (!unhex(key_hex, kw, 32))
+        co_return Answer{400, "{\"error\":\"bad_request\"}"};
+    const bool may = co_await role(member) == Role::OPERATOR;
+    const bool ok = may && set_unlocker(data_dir_, key_, member, kw, err);
+    OPENSSL_cleanse(kw, sizeof kw);
+    OPENSSL_cleanse(key_hex.data(), key_hex.size());
+    if (!ok) {
+        if (!err.empty() && err != "not allowed")
+            LOG_ERROR << "a Puddle's unlock key was not kept: " << err;
+        co_return Answer{409, "{\"error\":\"not_allowed\"}"};
+    }
+    LOG_INFO << member << "'s Puddle can now unlock this Pond";
+    co_return Answer{204, ""};
 }
 
 Task<std::string> Service::offer_json(std::string member)

@@ -4,6 +4,7 @@
  * the SHA-256 of its first public key, and is what members sign their requests for. The key can be replaced (ezp2p/pond#58); the id
  * stays. <data_dir>/pond.keys, which is public, is the chain that says how the key came to be what it is. */
 
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,6 +21,8 @@ struct PondKey {
      * both halves; create_key only the public one. */
     unsigned char seal_pub[32] = {};
     std::shared_ptr<unsigned char> seal_secret;
+
+    std::string opened_by; /* the member whose Puddle's key opened a wrapped pond.key (ezp2p/pond#60); "" if it was something else */
 
     std::string chain; /* pond.keys (the wiki's protocol/ponds, "Keys"); "" until there is a backup key */
 
@@ -45,6 +48,7 @@ bool create_key(const std::string &data_dir, PondKey &out, std::string &err);
 struct Unlock {
     std::string secret;     /* a container secret ("" for none) */
     std::string passphrase; /* "" for none */
+    std::string kind, kw;   /* or the 32-byte key a way in of that kind ("secret", "passphrase", "puddle") gives */
 };
 
 /* What there is to unlock pond.key with: from `secret_file` (the `unlock_secret_file` setting) or $POND_UNLOCK_SECRET_FILE,
@@ -62,6 +66,32 @@ bool load_key(const std::string &data_dir, PondKey &out, std::string &err, const
  * (`ways` empty) as a plain hex line again. The key itself (and so the Pond) stays the same: `unlock` opens it as it is now.
  * Written whole or not at all. */
 bool rewrap_key(const std::string &data_dir, const Unlock &unlock, const Unlock &ways, std::string &err, unsigned log2_n = 17);
+
+/* A locked Pond (ezp2p/pond#60; the wiki's protocol/unlock): pondd started with nothing that opens a wrapped pond.key waits for
+ * someone who can. A wrapped pond.key also says:
+ *
+ *   "unlock":{"seed":..,"pub":..,"cert":..}   an Ed25519 key in the clear, to sign with while locked; the Pond's public key, and
+ *                                             its certificate for the unlock key (pp_unlock_cert_sign)
+ *   "puddles":{"<member>":"<60 bytes>"}       the operators whose Puddles may unlock it: the seed wrapped under a key only that
+ *                                             Puddle keeps (kind "puddle"), or "" until the Puddle has given one */
+struct LockedKey {
+    std::string id, kid; /* `kid`: which key is locked, the first 32 hex characters of its SHA-256 */
+    unsigned char pub[32], unlock_seed[32];
+    std::string cert, chain;
+    ~LockedKey();
+};
+bool read_locked(const std::string &data_dir, LockedKey &out, std::string &err);
+/* Give a wrapped pond.key an unlock key if it has none yet (`key` is it, opened). Nothing to do for a plain one. */
+bool ensure_unlock_key(const std::string &data_dir, const PondKey &key, std::string &err);
+/* The 32-byte key that `u`'s secret or passphrase gives, checked to open pond.key, and which kind it is. */
+bool wrapping_key(const std::string &data_dir, const Unlock &u, std::string &kind, std::string &kw, std::string &err);
+
+/* Whose Puddles may unlock it, and whether each has given its key: member -> given. */
+std::map<std::string, bool> unlockers(const std::string &data_dir);
+constexpr size_t UNLOCKERS_MAX = 20;
+bool allow_unlock(const std::string &data_dir, const std::string &member, bool allow, std::string &err);
+/* The key a member's Puddle made and keeps: it opens pond.key from now on. Only for a member allowed. */
+bool set_unlocker(const std::string &data_dir, const PondKey &key, const std::string &member, const unsigned char kw[32], std::string &err);
 
 /* Replacing the key (ezp2p/pond#58). It needs the Pond's key and the backup key, which only the operator keeps, so a stolen
  * pond.key can't replace itself. A backup key is 52 characters of base32, the seed of an Ed25519 key. */

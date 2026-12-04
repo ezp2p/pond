@@ -4,6 +4,7 @@
  * and leaving. Skipped (77) without a puddled. */
 
 #include "harness.h"
+#include "key.h"
 
 #include <sys/stat.h>
 
@@ -540,6 +541,89 @@ int main()
     CHECK(ann.post(P + "/admin/channels/create", "{\"name\":\"news\"}", &out) == 400 && has(out, "already a channel"));
     CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"name\":\"news\""); }));
     CHECK(has(ann.get(P + "/admin/bans"), "\"bans\":[]"));
+
+    /* ---- locked (ezp2p/pond#60): it starts waiting, proves it is the Pond, and is unlocked by pondctl or an operator's Puddle ---- */
+    {
+        const std::string ann_id = str_of(ann.get(P), "me");
+        const std::string secret = db.dir + "/secret";
+        std::ofstream(secret) << "the secret pond.key is wrapped for";
+        auto list = [](Node &n) { return n.get("/api/v1/ponds"); };
+        CHECK(has(ann.get(P + "/unlock"), "\"no\""));
+        CHECK(pond.ctl("key allow " + ann_id, &out) != 0 && has(out, "plain"));
+        CHECK(ann.post(P + "/unlock/setup", "{}", &out) == 409 && has(out, "not_allowed"));
+        CHECK(pond.ctl("key wrap --secret-file " + secret) == 0);
+        CHECK(pond.ctl("unlock < /dev/null", &out) != 0); /* nothing to unlock it with */
+        CHECK(pond.ctl("key allow " + str_of(ben.get(P), "me"), &out) != 0 && has(out, "not an operator"));
+        CHECK(pond.ctl("key allow " + ann_id) == 0 && has(ann.get(P + "/unlock"), "\"allowed\""));
+        CHECK(has(ben.get(P + "/unlock"), "\"no\"") && ben.post(P + "/unlock/setup", "{}", &out) == 409);
+        CHECK(has(list(ann), "\"can_unlock\":false"));
+        CHECK(ann.post(P + "/unlock/setup", "{}") == 204 && has(ann.get(P + "/unlock"), "\"set\"") && has(list(ann), "\"can_unlock\":true"));
+        CHECK(ann.post(P + "/unlock", "{}", &out) == 409 && has(out, "not_locked"));
+        ann.down(); /* its key is kept */
+        CHECK(ann.up());
+
+        /* locked: 404 to everything but its own offer; members are told so, and nothing of theirs is sent */
+        pond.down();
+        CHECK(pond.up());
+        CHECK(https(pond.port, "GET", "/unlock/v1", "").status == 404 && https(pond.port, "GET", "/unlock/v1?id=" + ann_id, "").status == 404 &&
+              https(pond.port, "GET", "/pond/v1/info", "").status == 404 && https(pond.port, "GET", "/", "").status == 404);
+        Reply offer = https(pond.port, "GET", "/unlock/v1?id=" + pid, "");
+        CHECK(offer.status == 200 && has(offer.body, "\"kid\""));
+        for (const std::string &bad : {std::string(""), std::string("{}"), "{\"kind\":\"puddle\",\"enc\":\"" + std::string(64, '0') + "\",\"sealed\":\"" + std::string(96, '0') + "\"}"})
+            CHECK(https(pond.port, "POST", "/unlock/v1?id=" + pid, bad).status == 404);
+        CHECK(until([&] { return has(list(ann), "\"status\":\"locked\""); }, 70000));
+        CHECK(until([&] { return has(list(ben), "\"status\":\"locked\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"while locked\"}", &out) == 502 && has(out, "locked"));
+        CHECK(ben.post(P + "/unlock", "{}", &out) == 409 && has(out, "no_key"));
+        CHECK(ann.post(P + "/unlock", "{}") == 204);
+        CHECK(until([&] { return has(list(ann), "\"status\":\"connected\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"unlocked from a Puddle\"}") == 200 && !has(ann.get(msgs), "while locked"));
+        CHECK(until([&] { return has(ben.get(msgs), "unlocked from a Puddle"); }, 70000));
+        CHECK(https(pond.port, "GET", "/unlock/v1?id=" + pid, "").status == 404); /* no longer locked */
+
+        /* a fresh key at each start: what was offered before doesn't do */
+        pond.down();
+        CHECK(pond.up());
+        CHECK(https(pond.port, "GET", "/unlock/v1?id=" + pid, "").body != offer.body);
+        setenv("POND_UNLOCK_SECRET", "not the secret it is wrapped for", 1);
+        CHECK(pond.ctl("unlock", &out) != 0 && has(out, "wrong"));
+        setenv("POND_UNLOCK_SECRET", "the secret pond.key is wrapped for", 1);
+        CHECK(pond.ctl("unlock", &out) == 0 && has(out, "unlocked"));
+        CHECK(until([&] { return pond.ctl("unlock", &out) != 0 && has(out, "isn't waiting"); }));
+        unsetenv("POND_UNLOCK_SECRET");
+        CHECK(until([&] { return has(list(ann), "\"status\":\"connected\""); }, 70000));
+
+        /* someone with the Pond's address, and a Pond of their own, can't make it seem locked */
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key", pond.dir + "/pond.key.mine");
+        PondKey thief;
+        std::string err;
+        CHECK(create_key(pond.dir, thief, err));
+        Unlock theirs;
+        theirs.secret = "a thief's secret, long enough";
+        CHECK(rewrap_key(pond.dir, {}, theirs, err));
+        {
+            std::ifstream f(pond.dir + "/pond.key");
+            std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            f.close();
+            for (size_t at = 0; (at = text.find(thief.id, at)) != std::string::npos;)
+                text.replace(at, 52, pid); /* it says it is this Pond */
+            std::ofstream(pond.dir + "/pond.key") << text;
+        }
+        CHECK(!pond.up() || https(pond.port, "GET", "/unlock/v1?id=" + pid, "").status != 200); /* pondd itself won't */
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key.mine", pond.dir + "/pond.key");
+
+        /* taken away: refused, though its Puddle still has the key */
+        CHECK(pond.ctl("key disallow " + ann_id, &out) == 0);
+        CHECK(pond.up());
+        CHECK(ann.post(P + "/unlock", "{}", &out) == 409 && has(out, "unlock_refused"));
+        CHECK(pond.ctl("key unwrap < /dev/null", &out) != 0);
+        setenv("POND_UNLOCK_SECRET", "the secret pond.key is wrapped for", 1);
+        CHECK(pond.ctl("unlock") == 0 && pond.ctl("key unwrap") == 0);
+        unsetenv("POND_UNLOCK_SECRET");
+        CHECK(until([&] { return has(list(ann), "\"status\":\"connected\"") && has(list(ben), "\"status\":\"connected\""); }, 70000));
+    }
 
     /* ---- removed by the admin ---- */
     std::string ben_id = str_of(ben.get(P), "me");
