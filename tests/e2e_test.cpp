@@ -499,6 +499,32 @@ int main()
         CHECK(until([&] { return has(ben.get(msgs), "the real one again"); }, 70000));
         CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
         CHECK(!has(ann.get(msgs), "to the thief"));
+        /* the owner checks a Pond that couldn't prove itself (ezp2p/pond#59): here it was put back from a backup made before its key
+         * was replaced, so it is the same Pond, with keys that don't follow from the ones held */
+        std::string code, real;
+        CHECK(pond.ctl("key code", &real) == 0 && real.size() >= 105);
+        real = real.substr(0, 105);
+        CHECK(ann.post(P + "/trust", "{\"code\":\"" + real + "\"}", &out) == 409 && has(out, "not_needed"));
+        pond.down();
+        std::filesystem::remove(pond.dir + "/pond.keys");
+        std::filesystem::copy_file(pond.dir + "/stolen.key", pond.dir + "/pond.key", std::filesystem::copy_options::overwrite_existing);
+        CHECK(pond.up());
+        CHECK(until([&] { return has(ann.get("/api/v1/ponds"), "\"status\":\"not_proven\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"while in doubt\"}", &out) == 502 && has(out, "not_proven"));
+        CHECK(pond.ctl("key code", &code) == 0);
+        code = code.substr(0, 105);
+        CHECK(ann.post(P + "/trust", "{\"code\":\"nonsense\"}", &out) == 400 && has(out, "bad_code"));
+        CHECK(ann.post(P + "/trust", "{\"code\":\"" + std::string(52, 'a') + code.substr(52) + "\"}", &out) == 409 && has(out, "other_pond"));
+        CHECK(ann.post(P + "/trust", "{\"code\":\"" + real + "\"}", &out) == 409 && has(out, "code_refused")); /* not what is there */
+        CHECK(has(ann.get("/api/v1/ponds"), "\"status\":\"not_proven\""));
+        CHECK(ann.post(P + "/trust", "{\"code\":\" " + code + " \"}") == 204);
+        CHECK(until([&] { return has(ann.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"checked it\"}") == 200 && !has(ann.get(msgs), "while in doubt"));
+        /* Ben hasn't checked: still warned, and then told by the operator too */
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"not_proven\""); }, 70000));
+        CHECK(!has(ben.get(msgs), "checked it"));
+        CHECK(ben.post(P + "/trust", "{\"code\":\"" + code + "\"}") == 204);
+        CHECK(until([&] { return has(ben.get(msgs), "checked it"); }, 70000));
     }
 
     /* ---- roles: offered from pondctl, accepted in the app, and used from it ---- */
