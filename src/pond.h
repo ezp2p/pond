@@ -63,9 +63,9 @@ constexpr int PROTOCOL = 14; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              * 14: editing and deleting messages, and the message log ("Editing and deleting messages"): a message's
                              *    `edited`, the events `message_edited` and `message_deleted`, the permissions manage_messages and
                              *    view_message_log, and the routes under /pond/v1/channels/{channel}/messages/{message} and .../log */
-constexpr std::array<const char *, 15> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+constexpr std::array<const char *, 16> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
-                                                "message_edits"}; /* and "voice", when voice is on */
+                                                "message_edits", "addresses"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -260,6 +260,11 @@ public:
     int wait_ms = 25000; /* how long events() holds a request */
     /* host[:port] invite links name (pond.yaml's `address`): set by pondd and pondctl */
     std::string link_address;
+    /* How people reach this Pond, the one to use first (pond.yaml's `address`): told to members in `pond` as {seq, list}, with a
+     * `seq` larger than the last whenever the list changes, so a Puddle never goes back to an older one (ezp2p/pond#56). The
+     * same list as before, or none, changes nothing. Their Puddles believe it as they believe everything the Pond says: by
+     * the receipt on the answer. */
+    Task<Outcome> announce_addresses(std::vector<std::string> list);
     /* The link to give out for an invite: pond://<address>?invite=<token>&k=<the sealing key> */
     std::string invite_link(const std::string &token) const;
 
