@@ -4,6 +4,8 @@
 #include "json.h"
 #include "seal.h"
 
+#include <puddle_proto.h>
+
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
@@ -44,6 +46,10 @@ bool create_key(const std::string &data_dir, PondKey &out, std::string &err)
     std::filesystem::create_directories(data_dir, ec);
     if (ec) {
         err = "cannot make " + data_dir;
+        return false;
+    }
+    if (std::filesystem::exists(data_dir + "/pond.keys", ec)) { /* its key is missing: another wouldn't be this Pond's */
+        err = data_dir + "/pond.keys is there without pond.key: put pond.key back, or move pond.keys away to make a different Pond";
         return false;
     }
     unsigned char seed[32];
@@ -139,9 +145,8 @@ bool aead(bool seal, const unsigned char kw[32], const unsigned char nonce[12], 
 }
 
 /* the seed out of a wrapped pond.key, by any way `u` gives */
-bool unwrap(const Json::Value &j, const Unlock &u, unsigned char seed[32], std::string &err)
+bool unwrap(const Json::Value &j, const Unlock &u, unsigned char seed[32], std::string &id, std::string &err)
 {
-    std::string id;
     if (!get_string(j, "id", id) || !j.isMember("wraps") || !j["wraps"].isArray()) {
         err = "pond.key is damaged";
         return false;
@@ -168,11 +173,7 @@ bool unwrap(const Json::Value &j, const Unlock &u, unsigned char seed[32], std::
         OPENSSL_cleanse(kw, sizeof kw);
         if (!ok)
             continue;
-        PondKey k;
-        std::string e;
-        if (public_of(seed, k, e) && k.id == id)
-            return true;
-        OPENSSL_cleanse(seed, 32);
+        return true;
     }
     err = tried ? "pond.key could not be unlocked with what was given (a wrong passphrase or secret?)"
                 : "pond.key is wrapped: give its secret (unlock_secret_file in pond.yaml, POND_UNLOCK_SECRET_FILE or POND_UNLOCK_SECRET), "
@@ -180,10 +181,11 @@ bool unwrap(const Json::Value &j, const Unlock &u, unsigned char seed[32], std::
     return false;
 }
 
-/* the seed pond.key holds, unlocked */
-bool read_seed(const std::string &data_dir, const Unlock &u, unsigned char seed[32], std::string &err)
+/* the seed the key file at `path` holds, unlocked, and the Pond it says it is for ("" if it doesn't: a plain line) */
+bool seed_from(const std::string &path, const Unlock &u, unsigned char seed[32], std::string &id, std::string &err)
 {
-    std::string path = data_dir + "/pond.key", text;
+    std::string text;
+    id.clear();
     if (!read_all(path, text) || text.empty()) {
         err = "no key at " + path + " (run pondctl init)";
         return false;
@@ -195,7 +197,7 @@ bool read_seed(const std::string &data_dir, const Unlock &u, unsigned char seed[
         if (!ok)
             err = path + " is damaged";
         else
-            ok = unwrap(j, u, seed, err);
+            ok = unwrap(j, u, seed, id, err);
     } else {
         ok = text.size() >= 64 && unhex(std::string_view(text).substr(0, 64), seed, 32);
         if (!ok)
@@ -205,10 +207,75 @@ bool read_seed(const std::string &data_dir, const Unlock &u, unsigned char seed[
     return ok;
 }
 
-/* `text` as pond.key, whole or not at all, owner-only */
-bool write_key_file(const std::string &data_dir, const std::string &text, std::string &err)
+void sync_dir(const std::string &dir)
 {
-    std::string path = data_dir + "/pond.key", tmp = path + ".tmp";
+    int fd = open(dir.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        fsync(fd);
+        close(fd);
+    }
+}
+
+/* pond.keys, checked; `text` "" if there is none */
+bool read_chain(const std::string &data_dir, std::string &text, pp_pond_head &head, std::string &err)
+{
+    std::string path = data_dir + "/pond.keys";
+    char why[200] = "";
+    text.clear();
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec)
+        return true;
+    if (!read_all(path, text) || pp_pond_chain_verify(text.data(), text.size(), nullptr, &head, why, sizeof why) != 0) {
+        err = path + " is damaged" + (*why ? std::string(": ") + why : "");
+        return false;
+    }
+    return true;
+}
+
+/* The Pond's seed, unlocked, with its public half, id and chain in `k`. Finishes replacing a key that was stopped halfway. */
+bool read_seed(const std::string &data_dir, const Unlock &u, unsigned char seed[32], PondKey &k, std::string &err)
+{
+    const std::string path = data_dir + "/pond.key", next = path + ".next";
+    pp_pond_head head;
+    std::string id, why;
+    if (!read_chain(data_dir, k.chain, head, err))
+        return false;
+    /* does `at` hold the key that the chain ends in? */
+    auto current = [&](const std::string &at, std::string &e) {
+        if (!seed_from(at, u, seed, id, e))
+            return false;
+        if (!public_of(seed, k, e)) {
+            OPENSSL_cleanse(seed, 32);
+            return false;
+        }
+        bool ok = k.chain.empty() || !memcmp(k.pub, head.sign_pub, 32);
+        if (ok && !k.chain.empty())
+            k.id = head.id;
+        if (ok && (id.empty() || id == k.id))
+            return true;
+        OPENSSL_cleanse(seed, 32);
+        e = ok ? at + " is damaged" : at + " is not the key pond.keys says this Pond has (an old copy?)";
+        return false;
+    };
+    if (current(path, err))
+        return true;
+    std::error_code ec;
+    if (k.chain.empty() || !std::filesystem::exists(next, ec) || !current(next, why))
+        return false;
+    if (rename(next.c_str(), path.c_str()) != 0) {
+        OPENSSL_cleanse(seed, 32);
+        err = "cannot write " + path;
+        return false;
+    }
+    sync_dir(data_dir);
+    err.clear();
+    return true;
+}
+
+/* `text` as <data_dir>/<name>, whole or not at all, owner-only */
+bool write_key_file(const std::string &data_dir, const std::string &name, const std::string &text, std::string &err)
+{
+    std::string path = data_dir + "/" + name, tmp = path + ".tmp";
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     bool ok = fd >= 0 && write(fd, text.data(), text.size()) == (ssize_t)text.size() && fsync(fd) == 0;
     if (fd >= 0)
@@ -219,11 +286,7 @@ bool write_key_file(const std::string &data_dir, const std::string &text, std::s
         err = "cannot write " + path;
         return false;
     }
-    int dfd = open(data_dir.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        fsync(dfd);
-        close(dfd);
-    }
+    sync_dir(data_dir);
     return true;
 }
 
@@ -292,10 +355,10 @@ bool key_wrapped(const std::string &data_dir, std::string *id)
 bool load_key(const std::string &data_dir, PondKey &out, std::string &err, const Unlock &unlock)
 {
     unsigned char seed[32];
-    if (!read_seed(data_dir, unlock, seed, err))
+    if (!read_seed(data_dir, unlock, seed, out, err))
         return false;
-    bool ok = public_of(seed, out, err);
-    if (ok) {
+    bool ok = true;
+    {
         out.secret.reset(EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr, seed, 32), EVP_PKEY_free);
         out.seal_secret.reset(new unsigned char[32], [](unsigned char *p) {
             OPENSSL_cleanse(p, 32);
@@ -310,61 +373,157 @@ bool load_key(const std::string &data_dir, PondKey &out, std::string &err, const
     return ok;
 }
 
+/* a key file's text: `seed` wrapped for `ways`, or a plain line when they give none; "" (and `err`) if it can't be made */
+static std::string key_text(const unsigned char seed[32], const std::string &id, const Unlock &ways, unsigned log2_n, std::string &err)
+{
+    if (ways.secret.empty() && ways.passphrase.empty())
+        return hex(seed, 32) + "\n";
+    if (!ways.secret.empty() && ways.secret.size() < SECRET_MIN) {
+        err = "an unlock secret needs at least 16 bytes";
+        return "";
+    }
+    Json::Value j(Json::objectValue), wraps(Json::arrayValue);
+    j["v"] = 1;
+    j["id"] = id;
+    for (int which = 0; which < 2; which++) {
+        const std::string &given = which == 0 ? ways.secret : ways.passphrase;
+        if (given.empty())
+            continue;
+        unsigned char salt[SALT], kw[32], wrapped[WRAPPED];
+        bool ok = random_bytes(salt, SALT) && random_bytes(wrapped, 12) &&
+                  (which == 0 ? secret_key(given, salt, kw) : passphrase_key(given, salt, log2_n, 8, 1, kw)) &&
+                  aead(true, kw, wrapped, aad_of(which == 0 ? "secret" : "passphrase", id), seed, 32, wrapped + 12, wrapped + 12 + 32);
+        OPENSSL_cleanse(kw, sizeof kw);
+        if (!ok) {
+            err = "cannot wrap the key";
+            return "";
+        }
+        Json::Value w(Json::objectValue);
+        w["kind"] = which == 0 ? "secret" : "passphrase";
+        w["salt"] = hex(salt, SALT);
+        if (which == 1) {
+            w["scrypt"]["log2_n"] = log2_n;
+            w["scrypt"]["r"] = 8;
+            w["scrypt"]["p"] = 1;
+        }
+        w["wrapped"] = hex(wrapped, WRAPPED);
+        wraps.append(w);
+    }
+    j["wraps"] = wraps;
+    Json::StreamWriterBuilder b;
+    b["indentation"] = "";
+    return Json::writeString(b, j) + "\n";
+}
+
 bool rewrap_key(const std::string &data_dir, const Unlock &unlock, const Unlock &ways, std::string &err, unsigned log2_n)
 {
     unsigned char seed[32];
-    if (!read_seed(data_dir, unlock, seed, err))
-        return false;
     PondKey k;
-    if (!public_of(seed, k, err)) {
-        OPENSSL_cleanse(seed, sizeof seed);
+    if (!read_seed(data_dir, unlock, seed, k, err))
         return false;
-    }
-    std::string text;
-    if (ways.secret.empty() && ways.passphrase.empty()) {
-        text = hex(seed, 32) + "\n";
-    } else {
-        if (!ways.secret.empty() && ways.secret.size() < SECRET_MIN) {
-            OPENSSL_cleanse(seed, sizeof seed);
-            err = "an unlock secret needs at least 16 bytes";
-            return false;
-        }
-        Json::Value j(Json::objectValue), wraps(Json::arrayValue);
-        j["v"] = 1;
-        j["id"] = k.id;
-        for (int which = 0; which < 2; which++) {
-            const std::string &given = which == 0 ? ways.secret : ways.passphrase;
-            if (given.empty())
-                continue;
-            unsigned char salt[SALT], kw[32], wrapped[WRAPPED];
-            bool ok = random_bytes(salt, SALT) && random_bytes(wrapped, 12) &&
-                      (which == 0 ? secret_key(given, salt, kw) : passphrase_key(given, salt, log2_n, 8, 1, kw)) &&
-                      aead(true, kw, wrapped, aad_of(which == 0 ? "secret" : "passphrase", k.id), seed, 32, wrapped + 12, wrapped + 12 + 32);
-            OPENSSL_cleanse(kw, sizeof kw);
-            if (!ok) {
-                OPENSSL_cleanse(seed, sizeof seed);
-                err = "cannot wrap the key";
-                return false;
-            }
-            Json::Value w(Json::objectValue);
-            w["kind"] = which == 0 ? "secret" : "passphrase";
-            w["salt"] = hex(salt, SALT);
-            if (which == 1) {
-                w["scrypt"]["log2_n"] = log2_n;
-                w["scrypt"]["r"] = 8;
-                w["scrypt"]["p"] = 1;
-            }
-            w["wrapped"] = hex(wrapped, WRAPPED);
-            wraps.append(w);
-        }
-        j["wraps"] = wraps;
-        Json::StreamWriterBuilder b;
-        b["indentation"] = "";
-        text = Json::writeString(b, j) + "\n";
-    }
+    std::string text = key_text(seed, k.id, ways, log2_n, err);
     OPENSSL_cleanse(seed, sizeof seed);
-    bool ok = write_key_file(data_dir, text, err);
+    bool ok = !text.empty() && write_key_file(data_dir, "pond.key", text, err);
     OPENSSL_cleanse(text.data(), text.size());
+    return ok;
+}
+
+/* ---- replacing the key (key.h) ---- */
+
+bool make_backup_key(std::string &text)
+{
+    unsigned char seed[32];
+    bool ok = random_bytes(seed, sizeof seed);
+    if (ok)
+        text = base32(seed, sizeof seed);
+    OPENSSL_cleanse(seed, sizeof seed);
+    return ok;
+}
+
+/* a backup key as typed: capitals, spaces and dashes don't matter */
+static bool backup_seed(const std::string &typed, unsigned char seed[32])
+{
+    std::string t;
+    for (char c : typed)
+        if (c != ' ' && c != '-' && c != '\t' && c != '\r' && c != '\n')
+            t += c >= 'A' && c <= 'Z' ? (char)(c - 'A' + 'a') : c;
+    bool ok = t.size() == 52 && pp_base32_decode(t.c_str(), seed, 32) == 0;
+    OPENSSL_cleanse(t.data(), t.size());
+    return ok;
+}
+
+static bool backup_public(const std::string &typed, unsigned char pub[32])
+{
+    unsigned char seed[32];
+    bool ok = backup_seed(typed, seed) && pp_ed25519_public(seed, pub) == 0;
+    OPENSSL_cleanse(seed, sizeof seed);
+    return ok;
+}
+
+bool start_chain(const std::string &data_dir, const Unlock &unlock, const std::string &backup, std::string &err)
+{
+    unsigned char seed[32], pub[32];
+    PondKey k;
+    if (!read_seed(data_dir, unlock, seed, k, err))
+        return false;
+    bool ok = false;
+    char line[PP_POND_RECORD_MAX];
+    size_t n = 0;
+    if (!k.chain.empty())
+        err = "this Pond has a backup key already; replacing the Pond's key gives a new one";
+    else if (!backup_public(backup, pub))
+        err = "that is not a backup key";
+    else if (!(n = pp_pond_chain_start(seed, pub, line, sizeof line)))
+        err = "cannot sign with the Pond's key";
+    else
+        ok = write_key_file(data_dir, "pond.keys", std::string(line, n), err);
+    OPENSSL_cleanse(seed, sizeof seed);
+    return ok;
+}
+
+bool replace_key(const std::string &data_dir, const Unlock &unlock, const std::string &backup, const std::string &next_backup, std::string &err,
+                 unsigned log2_n)
+{
+    unsigned char seed[32], fresh[32], bseed[32] = {}, next_pub[32];
+    PondKey k;
+    if (!read_seed(data_dir, unlock, seed, k, err))
+        return false;
+    bool ok = false;
+    char line[PP_POND_RECORD_MAX];
+    size_t n = 0;
+    std::string text;
+    if (k.chain.empty())
+        err = "this Pond has no backup key: make one first (pondctl key backup)";
+    else if (!backup_seed(backup, bseed) || !backup_public(next_backup, next_pub))
+        err = "that is not a backup key";
+    else if (!random_bytes(fresh, sizeof fresh))
+        err = "no randomness";
+    else if (!(n = pp_pond_chain_next(k.chain.data(), k.chain.size(), seed, fresh, bseed, next_pub, line, sizeof line)))
+        err = "that is not this Pond's backup key";
+    else {
+        /* a wrapped key stays wrapped, for whatever was given to open it */
+        Unlock ways = key_wrapped(data_dir) ? unlock : Unlock{};
+        text = key_text(fresh, k.id, ways, log2_n, err);
+        std::string chain = k.chain + std::string(line, n), id;
+        char why[200] = "";
+        pp_pond_head head;
+        unsigned char again[32];
+        if (text.empty()) {
+            /* err says */
+        } else if (pp_pond_chain_verify(chain.data(), chain.size(), k.id.c_str(), &head, why, sizeof why) != 0) {
+            err = why;
+        } else if (write_key_file(data_dir, "pond.key.next", text, err) && seed_from(data_dir + "/pond.key.next", unlock, again, id, err)) {
+            /* it opens again: the chain may name it. From then on it is the key, even if this stops here (read_seed). */
+            OPENSSL_cleanse(again, sizeof again);
+            ok = write_key_file(data_dir, "pond.keys", chain, err);
+            if (ok && rename((data_dir + "/pond.key.next").c_str(), (data_dir + "/pond.key").c_str()) == 0)
+                sync_dir(data_dir);
+        }
+    }
+    OPENSSL_cleanse(text.data(), text.size());
+    OPENSSL_cleanse(seed, sizeof seed);
+    OPENSSL_cleanse(fresh, sizeof fresh);
+    OPENSSL_cleanse(bseed, sizeof bseed);
     return ok;
 }
 

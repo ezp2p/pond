@@ -100,6 +100,9 @@ int main(int argc, char **argv)
             const Outcome o = co_await svc.announce_addresses(cfg.addresses);
             if (!o.empty())
                 LOG_ERROR << "the Pond's addresses could not be announced: " << o;
+            const Outcome k = co_await svc.announce_keys(); /* and of its keys (ezp2p/pond#58) */
+            if (!k.empty())
+                LOG_ERROR << "the Pond's keys could not be announced: " << k;
         });
         if (voice) {
             voice->start();

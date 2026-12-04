@@ -36,6 +36,8 @@ static const char USAGE[] =
     "  key wrap [--secret-file <file>] [--passphrase]   keep pond.key wrapped for a container secret and/or a passphrase\n"
     "  key unwrap                           keep pond.key as a plain hex line again\n"
     "    the key stays the same either way: the Pond is the same Pond. Unlocking it to rewrap: as pondd does\n"
+    "  key backup                           make the backup key, and show it once: replacing the Pond's key needs it\n"
+    "  key replace                          a new key for this Pond (the same Pond), and a new backup key; asks for the backup key\n"
     "  info                                 the Pond's id, link address, certificate and counts\n"
     "  name <name> [--description <text>]\n"
     "  icon <picture file>|off             the Pond's icon: a PNG, JPEG, GIF or WebP of at most 1 MiB\n"
@@ -225,6 +227,45 @@ static int key_command(const Config &cfg, const Unlock &unlock, const std::vecto
             return die(err);
         printf("id       %s\npond.key %s\n", wrapped ? id.c_str() : k.id.c_str(),
                wrapped ? "wrapped: pondd needs its secret or passphrase to start" : "plain: anyone with a copy of the data folder has it");
+        printf("backup   %s\n", access((cfg.data_dir + "/pond.keys").c_str(), F_OK) == 0 ? "made: the key can be replaced (pondctl key replace)"
+                                                                                           : "none: a stolen key can't be replaced (pondctl key backup)");
+        return 0;
+    }
+    if (args[0] == "backup" || args[0] == "replace") {
+        if (args.size() != 1)
+            return usage();
+        const bool replacing = args[0] == "replace";
+        PondKey now;
+        if (!load_key(cfg.data_dir, now, err, unlock))
+            return die(err);
+        if (replacing == now.chain.empty())
+            return die(replacing ? "this Pond has no backup key: make one first (pondctl key backup)"
+                                 : "this Pond has a backup key already; replacing the Pond's key gives a new one");
+        std::string backup, next;
+        if (replacing)
+            backup = read_hidden("backup key: ");
+        if (!make_backup_key(next))
+            return die("no randomness");
+        /* shown before anything changes: once it has, this is the only copy */
+        printf("\nThe %sbackup key, shown only now:\n\n ", replacing ? "new " : "");
+        for (size_t i = 0; i < next.size(); i += 4)
+            printf(" %s", next.substr(i, 4).c_str());
+        printf("\n\nWrite it down and keep it somewhere other than this server. Without it the Pond's key can't be replaced again.\n");
+        fflush(stdout);
+        fputs("Type yes once you have: ", stderr);
+        char line[16] = "";
+        if (!fgets(line, sizeof line, stdin) || strncmp(line, "yes", 3) != 0)
+            return die("nothing was changed");
+        if (!(replacing ? replace_key(cfg.data_dir, unlock, backup, next, err) : start_chain(cfg.data_dir, unlock, next, err)))
+            return die(err);
+        if (!replacing) {
+            printf("Done. Restart pondd, so members' Puddles hear of it.\n");
+            return 0;
+        }
+        printf("This Pond has a new key, and the same id. Restart pondd now: until then it uses the old key.\n"
+               "Invite links given out before no longer work: make new ones.\n");
+        if (key_wrapped(cfg.data_dir))
+            printf("pond.key is wrapped for what opened it just now; add any other way again with pondctl key wrap.\n");
         return 0;
     }
     Unlock ways;

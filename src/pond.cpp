@@ -240,7 +240,9 @@ Task<std::string> Service::pond_json(DbPtr db)
               ",\"shop\":{\"payments\":" + (v["stripe_key"].empty() ? "false" : "true") +
               ",\"test\":" + (v["stripe_key"].rfind("sk_live_", 0) == 0 || v["stripe_key"].rfind("rk_live_", 0) == 0 ? "false" : "true") + "}" +
               /* where it can be reached, the first first (feature `addresses`); only once it has said */
-              (v["addresses"].empty() ? "" : ",\"addresses\":" + v["addresses"]) + "}";
+              (v["addresses"].empty() ? "" : ",\"addresses\":" + v["addresses"]) +
+              /* how its key came to be what it is (feature `key_chain`); only once it has a backup key */
+              (key_.chain.empty() ? "" : ",\"keys\":" + jstr(key_.chain)) + "}";
 }
 
 Task<std::string> Service::channels_json(std::string member)
@@ -942,6 +944,34 @@ Task<Outcome> Service::set_name(std::string name, std::optional<std::string> des
         if (tx)
             tx->rollback();
         co_return refused(e);
+    }
+}
+
+Task<Outcome> Service::announce_keys()
+{
+    if (key_.chain.empty())
+        co_return "";
+    const std::string now = sha256_hex(key_.chain);
+    TxPtr tx;
+    try {
+        tx = co_await db_->newTransactionCoro();
+        Result r = co_await tx->execSqlCoro("SELECT value FROM settings WHERE name = 'keys_told' FOR UPDATE");
+        if (!r.empty() && text(r[0][0]) == now) {
+            tx->rollback();
+            co_return "";
+        }
+        co_await tx->execSqlCoro("REPLACE INTO settings (name, value) VALUES ('keys_told', ?)", now);
+        std::string pj = co_await pond_json(tx);
+        int64_t ev = co_await add_event(tx, "pond", pj);
+        if (!co_await Committed(std::move(tx)))
+            co_return "the database did not commit it";
+        bump(ev);
+        LOG_INFO << "members are told this Pond's keys";
+        co_return "";
+    } catch (const DrogonDbException &e) {
+        if (tx)
+            tx->rollback();
+        co_return e.base().what();
     }
 }
 

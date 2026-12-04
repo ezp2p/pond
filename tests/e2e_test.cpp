@@ -457,6 +457,50 @@ int main()
     CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
     CHECK(!has(ann.get(msgs), "to an impostor"));
 
+    /* ---- the Pond's key replaced (ezp2p/pond#58): its members carry on, the one who was away too, and the old key is no good ---- */
+    {
+        auto typed = [&](const std::string &text, const std::string &cmd) {
+            std::ofstream(db.dir + "/typed") << text;
+            return pond.ctl(cmd + " < " + db.dir + "/typed", &out);
+        };
+        CHECK(typed("yes\n", "key backup") == 0);
+        std::string backup;
+        size_t at = out.find("shown only now:\n\n"), end = out.find("\n\nWrite", at);
+        CHECK(at != std::string::npos && end != std::string::npos);
+        for (char c : out.substr(at + 17, end - at - 17))
+            backup += c == ' ' ? std::string() : std::string(1, c);
+        pond.down();
+        CHECK(pond.up());
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"it has a backup key\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "it has a backup key"); }, 70000));
+        ben.down(); /* away meanwhile */
+        std::filesystem::copy_file(pond.dir + "/pond.key", pond.dir + "/stolen.key");
+        CHECK(typed(backup + "\nyes\n", "key replace") == 0);
+        pond.down();
+        CHECK(pond.up());
+        CHECK(until([&] { return ann.post(msgs + "/send", "{\"body\":\"with a new key\"}") == 200; }, 70000));
+        CHECK(ben.up());
+        CHECK(until([&] { return has(ben.get(msgs), "with a new key"); }, 70000));
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
+        CHECK(has(ben.get(P), pid)); /* the same Pond */
+        /* someone with the old key, at its address, is not the Pond any more */
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key", pond.dir + "/pond.key.real");
+        std::filesystem::rename(pond.dir + "/pond.keys", pond.dir + "/pond.keys.real");
+        std::filesystem::copy_file(pond.dir + "/stolen.key", pond.dir + "/pond.key");
+        CHECK(pond.up());
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"to the thief\"}", &out) == 502 && has(out, "not_proven"));
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key.real", pond.dir + "/pond.key");
+        std::filesystem::rename(pond.dir + "/pond.keys.real", pond.dir + "/pond.keys");
+        CHECK(pond.up());
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"the real one again\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "the real one again"); }, 70000));
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
+        CHECK(!has(ann.get(msgs), "to the thief"));
+    }
+
     /* ---- roles: offered from pondctl, accepted in the app, and used from it ---- */
     CHECK(pond.ctl("member offer " + str_of(ann.get(P), "me") + " operator --yes") == 0);
     CHECK(until([&] { return has(ann.get("/api/v1/ponds"), "\"offer\":{\"id\":"); })); /* an event for Ann alone */

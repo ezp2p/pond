@@ -1,7 +1,8 @@
 #pragma once
 
-/* The Pond's key (docs/design.md, "Who a Pond is"): an Ed25519 key pair in <data_dir>/pond.key, mode 0600. Its id is made like a
- * Puddle's user id, base32 of the SHA-256 of the public key, and is what members sign their requests for. */
+/* The Pond's key (docs/design.md, "Who a Pond is"): an Ed25519 key pair in <data_dir>/pond.key, mode 0600. Its id is base32 of
+ * the SHA-256 of its first public key, and is what members sign their requests for. The key can be replaced (ezp2p/pond#58); the id
+ * stays. <data_dir>/pond.keys, which is public, is the chain that says how the key came to be what it is. */
 
 #include <memory>
 #include <string>
@@ -19,6 +20,8 @@ struct PondKey {
      * both halves; create_key only the public one. */
     unsigned char seal_pub[32] = {};
     std::shared_ptr<unsigned char> seal_secret;
+
+    std::string chain; /* pond.keys (the wiki's protocol/ponds, "Keys"); "" until there is a backup key */
 
     /* Ed25519 over `data`. false if this key has no private half, or signing failed. */
     bool sign(std::string_view data, unsigned char sig[64]) const;
@@ -59,5 +62,18 @@ bool load_key(const std::string &data_dir, PondKey &out, std::string &err, const
  * (`ways` empty) as a plain hex line again. The key itself (and so the Pond) stays the same: `unlock` opens it as it is now.
  * Written whole or not at all. */
 bool rewrap_key(const std::string &data_dir, const Unlock &unlock, const Unlock &ways, std::string &err, unsigned log2_n = 17);
+
+/* Replacing the key (ezp2p/pond#58). It needs the Pond's key and the backup key, which only the operator keeps, so a stolen
+ * pond.key can't replace itself. A backup key is 52 characters of base32, the seed of an Ed25519 key. */
+bool make_backup_key(std::string &text);
+
+/* Begin pond.keys, committing to `backup`. Refuses if it has begun: only replacing the key changes the backup key. */
+bool start_chain(const std::string &data_dir, const Unlock &unlock, const std::string &backup, std::string &err);
+
+/* A new key for this Pond, approved by `backup`, and `next_backup` from now on. A wrapped pond.key stays wrapped, for what
+ * `unlock` gives. The new key is written beside the old, then the chain, then it takes the old one's place: stopped anywhere,
+ * load_key finishes it or the old key still stands. */
+bool replace_key(const std::string &data_dir, const Unlock &unlock, const std::string &backup, const std::string &next_backup, std::string &err,
+                 unsigned log2_n = 17);
 
 } // namespace pond
