@@ -69,7 +69,7 @@ static Outcome refused(const DrogonDbException &e)
 }
 
 Service::Service(DbPtr db, PondKey key, std::string data_dir, trantor::EventLoop *timers)
-    : db_(std::move(db)), key_(std::move(key)), files_dir_(data_dir + "/files"), pictures_dir_(data_dir + "/pictures"), timers_(timers)
+    : db_(std::move(db)), key_(std::move(key)), data_dir_(data_dir), files_dir_(data_dir + "/files"), pictures_dir_(data_dir + "/pictures"), timers_(timers)
 {
 }
 
@@ -211,7 +211,7 @@ Task<std::string> Service::member_json_of(DbPtr db, std::string id)
 
 Task<std::string> Service::pond_json(DbPtr db)
 {
-    Result r = co_await db->execSqlCoro("SELECT name, value FROM settings WHERE name IN ('name', 'description', 'files.max_size', 'icon', 'banner', 'dms', 'dms.files_max', 'role_colors', 'everyone', 'stripe_key')");
+    Result r = co_await db->execSqlCoro("SELECT name, value FROM settings WHERE name IN ('name', 'description', 'files.max_size', 'icon', 'banner', 'dms', 'dms.files_max', 'role_colors', 'everyone', 'stripe_key', 'addresses')");
     std::map<std::string, std::string> v;
     for (const auto &row : r)
         v[text(row[0])] = text(row[1]);
@@ -238,7 +238,11 @@ Task<std::string> Service::pond_json(DbPtr db)
               ",\"everyone\":{\"permissions\":" + permissions_json(v["everyone"].empty() ? EVERYONE_DEFAULT : strtoll(v["everyone"].c_str(), nullptr, 10) & ALL_PERMISSIONS) + "}" +
               /* whether the shop takes payments, and whether they are only tests (protocol 13, "Shop"); the key itself never goes */
               ",\"shop\":{\"payments\":" + (v["stripe_key"].empty() ? "false" : "true") +
-              ",\"test\":" + (v["stripe_key"].rfind("sk_live_", 0) == 0 || v["stripe_key"].rfind("rk_live_", 0) == 0 ? "false" : "true") + "}}";
+              ",\"test\":" + (v["stripe_key"].rfind("sk_live_", 0) == 0 || v["stripe_key"].rfind("rk_live_", 0) == 0 ? "false" : "true") + "}" +
+              /* where it can be reached, the first first (feature `addresses`); only once it has said */
+              (v["addresses"].empty() ? "" : ",\"addresses\":" + v["addresses"]) +
+              /* how its key came to be what it is (feature `key_chain`); only once it has a backup key */
+              (key_.chain.empty() ? "" : ",\"keys\":" + jstr(key_.chain)) + "}";
 }
 
 Task<std::string> Service::channels_json(std::string member)
@@ -935,6 +939,72 @@ Task<Outcome> Service::set_name(std::string name, std::optional<std::string> des
         if (!co_await Committed(std::move(tx)))
             co_return "the database did not commit it";
         bump(ev);
+        co_return "";
+    } catch (const DrogonDbException &e) {
+        if (tx)
+            tx->rollback();
+        co_return refused(e);
+    }
+}
+
+Task<Outcome> Service::announce_keys()
+{
+    if (key_.chain.empty())
+        co_return "";
+    const std::string now = sha256_hex(key_.chain);
+    TxPtr tx;
+    try {
+        tx = co_await db_->newTransactionCoro();
+        Result r = co_await tx->execSqlCoro("SELECT value FROM settings WHERE name = 'keys_told' FOR UPDATE");
+        if (!r.empty() && text(r[0][0]) == now) {
+            tx->rollback();
+            co_return "";
+        }
+        co_await tx->execSqlCoro("REPLACE INTO settings (name, value) VALUES ('keys_told', ?)", now);
+        std::string pj = co_await pond_json(tx);
+        int64_t ev = co_await add_event(tx, "pond", pj);
+        if (!co_await Committed(std::move(tx)))
+            co_return "the database did not commit it";
+        bump(ev);
+        LOG_INFO << "members are told this Pond's keys";
+        co_return "";
+    } catch (const DrogonDbException &e) {
+        if (tx)
+            tx->rollback();
+        co_return e.base().what();
+    }
+}
+
+Task<Outcome> Service::announce_addresses(std::vector<std::string> list)
+{
+    if (list.empty())
+        co_return "";
+    std::string l = "[";
+    for (const std::string &a : list)
+        l += (l.size() > 1 ? "," : "") + jstr(a);
+    l += "]";
+    TxPtr tx;
+    try {
+        tx = co_await db_->newTransactionCoro();
+        Result r = co_await tx->execSqlCoro("SELECT value FROM settings WHERE name = 'addresses' FOR UPDATE");
+        const std::string was = r.empty() ? "" : text(r[0][0]); /* {"seq":N,"list":[...]}, as written below */
+        const std::string head = "{\"seq\":";
+        int64_t seq = now_ms();
+        if (was.compare(0, head.size(), head) == 0) {
+            const size_t at = was.find(",\"list\":");
+            if (at != std::string::npos && was.substr(at + 8, was.size() - at - 9) == l) {
+                tx->rollback();
+                co_return "";
+            }
+            seq = std::max(seq, (int64_t)strtoll(was.c_str() + head.size(), nullptr, 10) + 1); /* a clock set back is no matter */
+        }
+        co_await tx->execSqlCoro("REPLACE INTO settings (name, value) VALUES ('addresses', ?)", head + std::to_string(seq) + ",\"list\":" + l + "}");
+        std::string pj = co_await pond_json(tx);
+        int64_t ev = co_await add_event(tx, "pond", pj);
+        if (!co_await Committed(std::move(tx)))
+            co_return "the database did not commit it";
+        bump(ev);
+        LOG_INFO << "members are told this Pond is at " << list.front() << (list.size() > 1 ? " (and other addresses)" : "");
         co_return "";
     } catch (const DrogonDbException &e) {
         if (tx)

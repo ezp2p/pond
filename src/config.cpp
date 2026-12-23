@@ -2,6 +2,7 @@
 
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace pond {
@@ -18,6 +19,44 @@ static bool scalar(const YAML::Node &n, const std::string &key, std::string &out
         return false;
     }
     out = n.Scalar();
+    return true;
+}
+
+/* one value, or a list of them: at least one, none empty, none twice */
+static bool one_or_more(const YAML::Node &n, const std::string &key, std::vector<std::string> &out, std::string &err)
+{
+    out.clear();
+    if (n.IsSequence()) {
+        for (const auto &x : n) {
+            std::string s;
+            if (!scalar(x, key, s, err))
+                return false;
+            out.push_back(s);
+        }
+    } else {
+        std::string s;
+        if (!scalar(n, key, s, err))
+            return false;
+        out.push_back(s);
+        if (s.empty() && key == "address") { /* address: "" is none, as it always was */
+            out.clear();
+            return true;
+        }
+    }
+    if (out.empty() || out.size() > ADDRESSES_MAX) {
+        err = key + " is one value, or a list of 1 to " + std::to_string(ADDRESSES_MAX) + where(n);
+        return false;
+    }
+    for (size_t i = 0; i < out.size(); i++) {
+        if (out[i].empty() || out[i].size() > 255 || out[i].find_first_of(" \t\r\n/?#@\"'\\") != std::string::npos) {
+            err = key + ": \"" + out[i] + "\" isn't " + (key == "listen" ? "an IP address" : "a host, or host:port") + where(n);
+            return false;
+        }
+        if (std::count(out.begin(), out.end(), out[i]) > 1) {
+            err = key + ": " + out[i] + " is there twice" + where(n);
+            return false;
+        }
+    }
     return true;
 }
 
@@ -153,10 +192,10 @@ bool load_config(const std::string &path, Config &out, std::string &err)
         std::string k = it->first.as<std::string>();
         YAML::Node v = it->second; /* a copy: it-> is a temporary the iterator makes, gone after this line */
         long wait;
-        ok = k == "listen"           ? scalar(v, "listen", out.listen, err)
+        ok = k == "listen"           ? one_or_more(v, "listen", out.listen, err)
              : k == "ports"          ? ports(v, chat, voice_new, err)
              : k == "port"           ? number(v, "port", 1, 65535, port_old, err)
-             : k == "address"        ? scalar(v, "address", out.address, err)
+             : k == "address"        ? one_or_more(v, "address", out.addresses, err)
              : k == "data_dir"       ? scalar(v, "data_dir", out.data_dir, err)
              : k == "unlock_secret_file" ? scalar(v, "unlock_secret_file", out.unlock_secret_file, err)
              : k == "threads"        ? number(v, "threads", 0, 1024, out.threads, err)
@@ -196,9 +235,10 @@ bool load_config(const std::string &path, Config &out, std::string &err)
 
 std::string link_address(const Config &c)
 {
-    if (!c.address.empty())
-        return c.address;
-    std::string host = c.listen == "0.0.0.0" || c.listen == "::" ? "127.0.0.1" : c.listen;
+    if (!c.addresses.empty())
+        return c.addresses.front();
+    const std::string &l = c.listen.front();
+    std::string host = l == "0.0.0.0" || l == "::" ? "127.0.0.1" : l;
     if (host.find(':') != std::string::npos)
         host = "[" + host + "]";
     return c.chat_port == 443 ? host : host + ":" + std::to_string(c.chat_port);

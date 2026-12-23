@@ -382,16 +382,25 @@ struct PondProc {
 
     explicit PondProc(TestDb &d) : db(d) {}
 
+    int wait_ms = 0;
+
+    /* pond.yaml, with what `listen` and `address` say (YAML; "" leaves address out) */
+    void write_conf(const std::string &listen, const std::string &address)
+    {
+        std::ofstream f(conf);
+        f << "listen: " << listen << "\n" << (address.empty() ? "" : "address: " + address + "\n") << "ports:\n  chat: " << port
+          << "\ndata_dir: " << dir << "\nevents_wait_ms: " << wait_ms << "\ndatabase:\n  host: 127.0.0.1\n  port: " << db.port
+          << "\n  user: root\n  name: pond\n" << extra;
+    }
+
     /* Write pond.yaml and run `pondctl init <name>`. */
     bool init(const std::string &name, int events_wait_ms)
     {
         dir = db.dir + "/pond";
         conf = db.dir + "/pond.yaml";
         port = free_port();
-        std::ofstream f(conf);
-        f << "listen: 127.0.0.1\nports:\n  chat: " << port << "\ndata_dir: " << dir << "\nevents_wait_ms: " << events_wait_ms
-          << "\ndatabase:\n  host: 127.0.0.1\n  port: " << db.port << "\n  user: root\n  name: pond\n" << extra;
-        f.close();
+        wait_ms = events_wait_ms;
+        write_conf("127.0.0.1", "");
         std::string out;
         if (ctl("init '" + name + "'", &out) != 0) {
             fprintf(stderr, "pondctl init: %s\n", out.c_str());

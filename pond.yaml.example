@@ -1,6 +1,6 @@
 # Pond configuration (docs/design.md, "pond.yaml")
 
-# Where pondd listens. Put IPv6 addresses in quotes.
+# Where pondd listens: one IP address, or a list ([192.0.2.1, "2001:db8::1"]). Put IPv6 addresses in quotes.
 listen: 0.0.0.0
 
 # The two ports, both 443 unless said: open 443 for TCP and UDP on the router.
@@ -8,7 +8,9 @@ ports:
   chat: 443     # TCP (HTTPS): everything but voice: joining, channels, messages, files
   voice: 443    # UDP: voice and video in voice channels
 
-# What invite links say: how people reach this Pond, host[:chat port] (the port is left off when it is 443).
+# How people reach this Pond, host[:chat port] (the port is left off when it is 443). Invite links say it, and members'
+# Puddles are told. To move, put the new address first and keep the old one working beside it for a week or so:
+#   address: [new.example.org, pond.example.org]
 address: pond.example.org
 
 # The Pond's key (pond.key) and TLS certificate (cert.pem, key.pem; a self-signed one is made if there is none).

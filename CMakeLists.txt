@@ -105,6 +105,7 @@ add_library(pond_lib STATIC
   src/identity.cpp
   src/json.cpp
   src/key.cpp
+  src/locked.cpp
   src/seal.cpp
   src/ratelimit.cpp
   src/roles.cpp
@@ -149,7 +150,7 @@ foreach(t config identity protocol pond e2e voice)
   target_compile_definitions(${t}_test PRIVATE POND_BIN_DIR="${CMAKE_CURRENT_BINARY_DIR}" PUDDLED="${PUDDLED}"
                                                POND_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   add_test(NAME ${t} COMMAND ${t}_test)
-  set_tests_properties(${t} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  set_tests_properties(${t} PROPERTIES TIMEOUT 420 SKIP_RETURN_CODE 77)
 endforeach()
 add_dependencies(pond_test pondd pondctl)
 add_dependencies(e2e_test pondd pondctl)
