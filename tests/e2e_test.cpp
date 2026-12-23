@@ -4,6 +4,7 @@
  * and leaving. Skipped (77) without a puddled. */
 
 #include "harness.h"
+#include "key.h"
 
 #include <sys/stat.h>
 
@@ -389,6 +390,48 @@ int main()
     CHECK(ben.post(msgs + "/send", "{\"body\":\"after the restart\"}") == 200);
     CHECK(until([&] { return has(ann.get(msgs), "after the restart"); }, 70000)); /* a follower backs off up to 60 s */
 
+    /* ---- the Pond moves (ezp2p/pond#57, #56): it listens at two addresses and says which to use first; its members' Puddles go
+     * there once it has answered there with its key. Skipped with a puddled from before this. ---- */
+    {
+        const std::string a1 = "127.0.0.1:" + std::to_string(pond.port), a2 = "127.0.0.2:" + std::to_string(pond.port);
+        const std::string both = "[127.0.0.1, 127.0.0.2]";
+        auto at = [&](Node &n, const std::string &a) { return has(n.get("/api/v1/ponds"), "pond://" + a) || has(n.get("/api/v1/ponds"), "\"address\":\"" + a); };
+        auto connected = [&](Node &n) { return has(n.get("/api/v1/ponds"), "\"status\":\"connected\""); };
+        CHECK(at(ann, a1));
+        ben.down(); /* misses the news */
+        pond.down();
+        pond.write_conf(both, "[\"" + a2 + "\", \"" + a1 + "\"]");
+        CHECK(pond.up());
+        CHECK(until([&] { return at(ann, a2) && connected(ann); }, 70000));
+        CHECK(ben.up());
+        CHECK(until([&] { return at(ben, a2) && connected(ben); }, 70000)); /* found it at the old address, and moved */
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"at the new address\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "at the new address"); }));
+        /* told of one where nothing is, then of one where something else answers: they stay where the Pond is */
+        for (const std::string &wrong : {std::string("127.0.0.1:1"), "127.0.0.1:" + std::to_string(ann.port)}) {
+            pond.down();
+            pond.write_conf(both, "[\"" + wrong + "\", \"" + a2 + "\"]");
+            CHECK(pond.up());
+            CHECK(until([&] { return connected(ann) && connected(ben); }, 70000));
+            CHECK(ann.post(msgs + "/send", "{\"body\":\"still here " + wrong + "\"}") == 200);
+            CHECK(until([&] { return has(ben.get(msgs), "still here " + wrong); }));
+            CHECK(at(ann, a2) && at(ben, a2));
+        }
+        /* the address in use goes, the other one it told them of still works: they go back to it */
+        pond.down();
+        pond.write_conf(both, "[\"" + a2 + "\", \"" + a1 + "\"]");
+        CHECK(pond.up());
+        CHECK(until([&] { return connected(ann) && connected(ben); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"told again\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "told again"); }));
+        pond.down();
+        pond.write_conf("127.0.0.1", "\"" + a1 + "\"");
+        CHECK(pond.up());
+        CHECK(until([&] { return at(ann, a1) && connected(ann) && at(ben, a1) && connected(ben); }, 140000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"and back\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "and back"); }));
+    }
+
     /* ---- receipts and sealing (the Puddle Protocol, spec/05 and spec/09): someone else at the Pond's address can't pass for
      * it, nor read what is sent there ---- */
     /* another key and another certificate, as someone who had taken over the address would have; even the same database */
@@ -415,6 +458,76 @@ int main()
     CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
     CHECK(!has(ann.get(msgs), "to an impostor"));
 
+    /* ---- the Pond's key replaced (ezp2p/pond#58): its members carry on, the one who was away too, and the old key is no good ---- */
+    {
+        auto typed = [&](const std::string &text, const std::string &cmd) {
+            std::ofstream(db.dir + "/typed") << text;
+            return pond.ctl(cmd + " < " + db.dir + "/typed", &out);
+        };
+        CHECK(typed("yes\n", "key backup") == 0);
+        std::string backup;
+        size_t at = out.find("shown only now:\n\n"), end = out.find("\n\nWrite", at);
+        CHECK(at != std::string::npos && end != std::string::npos);
+        for (char c : out.substr(at + 17, end - at - 17))
+            backup += c == ' ' ? std::string() : std::string(1, c);
+        pond.down();
+        CHECK(pond.up());
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"it has a backup key\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "it has a backup key"); }, 70000));
+        ben.down(); /* away meanwhile */
+        std::filesystem::copy_file(pond.dir + "/pond.key", pond.dir + "/stolen.key");
+        CHECK(typed(backup + "\nyes\n", "key replace") == 0);
+        pond.down();
+        CHECK(pond.up());
+        CHECK(until([&] { return ann.post(msgs + "/send", "{\"body\":\"with a new key\"}") == 200; }, 70000));
+        CHECK(ben.up());
+        CHECK(until([&] { return has(ben.get(msgs), "with a new key"); }, 70000));
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
+        CHECK(has(ben.get(P), pid)); /* the same Pond */
+        /* someone with the old key, at its address, is not the Pond any more */
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key", pond.dir + "/pond.key.real");
+        std::filesystem::rename(pond.dir + "/pond.keys", pond.dir + "/pond.keys.real");
+        std::filesystem::copy_file(pond.dir + "/stolen.key", pond.dir + "/pond.key");
+        CHECK(pond.up());
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"to the thief\"}", &out) == 502 && has(out, "not_proven"));
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key.real", pond.dir + "/pond.key");
+        std::filesystem::rename(pond.dir + "/pond.keys.real", pond.dir + "/pond.keys");
+        CHECK(pond.up());
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"the real one again\"}") == 200);
+        CHECK(until([&] { return has(ben.get(msgs), "the real one again"); }, 70000));
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
+        CHECK(!has(ann.get(msgs), "to the thief"));
+        /* the owner checks a Pond that couldn't prove itself (ezp2p/pond#59): here it was put back from a backup made before its key
+         * was replaced, so it is the same Pond, with keys that don't follow from the ones held */
+        std::string code, real;
+        CHECK(pond.ctl("key code", &real) == 0 && real.size() >= 105);
+        real = real.substr(0, 105);
+        CHECK(ann.post(P + "/trust", "{\"code\":\"" + real + "\"}", &out) == 409 && has(out, "not_needed"));
+        pond.down();
+        std::filesystem::remove(pond.dir + "/pond.keys");
+        std::filesystem::copy_file(pond.dir + "/stolen.key", pond.dir + "/pond.key", std::filesystem::copy_options::overwrite_existing);
+        CHECK(pond.up());
+        CHECK(until([&] { return has(ann.get("/api/v1/ponds"), "\"status\":\"not_proven\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"while in doubt\"}", &out) == 502 && has(out, "not_proven"));
+        CHECK(pond.ctl("key code", &code) == 0);
+        code = code.substr(0, 105);
+        CHECK(ann.post(P + "/trust", "{\"code\":\"nonsense\"}", &out) == 400 && has(out, "bad_code"));
+        CHECK(ann.post(P + "/trust", "{\"code\":\"" + std::string(52, 'a') + code.substr(52) + "\"}", &out) == 409 && has(out, "other_pond"));
+        CHECK(ann.post(P + "/trust", "{\"code\":\"" + real + "\"}", &out) == 409 && has(out, "code_refused")); /* not what is there */
+        CHECK(has(ann.get("/api/v1/ponds"), "\"status\":\"not_proven\""));
+        CHECK(ann.post(P + "/trust", "{\"code\":\" " + code + " \"}") == 204);
+        CHECK(until([&] { return has(ann.get("/api/v1/ponds"), "\"status\":\"connected\""); }));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"checked it\"}") == 200 && !has(ann.get(msgs), "while in doubt"));
+        /* Ben hasn't checked: still warned, and then told by the operator too */
+        CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"status\":\"not_proven\""); }, 70000));
+        CHECK(!has(ben.get(msgs), "checked it"));
+        CHECK(ben.post(P + "/trust", "{\"code\":\"" + code + "\"}") == 204);
+        CHECK(until([&] { return has(ben.get(msgs), "checked it"); }, 70000));
+    }
+
     /* ---- roles: offered from pondctl, accepted in the app, and used from it ---- */
     CHECK(pond.ctl("member offer " + str_of(ann.get(P), "me") + " operator --yes") == 0);
     CHECK(until([&] { return has(ann.get("/api/v1/ponds"), "\"offer\":{\"id\":"); })); /* an event for Ann alone */
@@ -428,6 +541,89 @@ int main()
     CHECK(ann.post(P + "/admin/channels/create", "{\"name\":\"news\"}", &out) == 400 && has(out, "already a channel"));
     CHECK(until([&] { return has(ben.get("/api/v1/ponds"), "\"name\":\"news\""); }));
     CHECK(has(ann.get(P + "/admin/bans"), "\"bans\":[]"));
+
+    /* ---- locked (ezp2p/pond#60): it starts waiting, proves it is the Pond, and is unlocked by pondctl or an operator's Puddle ---- */
+    {
+        const std::string ann_id = str_of(ann.get(P), "me");
+        const std::string secret = db.dir + "/secret";
+        std::ofstream(secret) << "the secret pond.key is wrapped for";
+        auto list = [](Node &n) { return n.get("/api/v1/ponds"); };
+        CHECK(has(ann.get(P + "/unlock"), "\"no\""));
+        CHECK(pond.ctl("key allow " + ann_id, &out) != 0 && has(out, "plain"));
+        CHECK(ann.post(P + "/unlock/setup", "{}", &out) == 409 && has(out, "not_allowed"));
+        CHECK(pond.ctl("key wrap --secret-file " + secret) == 0);
+        CHECK(pond.ctl("unlock < /dev/null", &out) != 0); /* nothing to unlock it with */
+        CHECK(pond.ctl("key allow " + str_of(ben.get(P), "me"), &out) != 0 && has(out, "not an operator"));
+        CHECK(pond.ctl("key allow " + ann_id) == 0 && has(ann.get(P + "/unlock"), "\"allowed\""));
+        CHECK(has(ben.get(P + "/unlock"), "\"no\"") && ben.post(P + "/unlock/setup", "{}", &out) == 409);
+        CHECK(has(list(ann), "\"can_unlock\":false"));
+        CHECK(ann.post(P + "/unlock/setup", "{}") == 204 && has(ann.get(P + "/unlock"), "\"set\"") && has(list(ann), "\"can_unlock\":true"));
+        CHECK(ann.post(P + "/unlock", "{}", &out) == 409 && has(out, "not_locked"));
+        ann.down(); /* its key is kept */
+        CHECK(ann.up());
+
+        /* locked: 404 to everything but its own offer; members are told so, and nothing of theirs is sent */
+        pond.down();
+        CHECK(pond.up());
+        CHECK(https(pond.port, "GET", "/unlock/v1", "").status == 404 && https(pond.port, "GET", "/unlock/v1?id=" + ann_id, "").status == 404 &&
+              https(pond.port, "GET", "/pond/v1/info", "").status == 404 && https(pond.port, "GET", "/", "").status == 404);
+        Reply offer = https(pond.port, "GET", "/unlock/v1?id=" + pid, "");
+        CHECK(offer.status == 200 && has(offer.body, "\"kid\""));
+        for (const std::string &bad : {std::string(""), std::string("{}"), "{\"kind\":\"puddle\",\"enc\":\"" + std::string(64, '0') + "\",\"sealed\":\"" + std::string(96, '0') + "\"}"})
+            CHECK(https(pond.port, "POST", "/unlock/v1?id=" + pid, bad).status == 404);
+        CHECK(until([&] { return has(list(ann), "\"status\":\"locked\""); }, 70000));
+        CHECK(until([&] { return has(list(ben), "\"status\":\"locked\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"while locked\"}", &out) == 502 && has(out, "locked"));
+        CHECK(ben.post(P + "/unlock", "{}", &out) == 409 && has(out, "no_key"));
+        CHECK(ann.post(P + "/unlock", "{}") == 204);
+        CHECK(until([&] { return has(list(ann), "\"status\":\"connected\""); }, 70000));
+        CHECK(ann.post(msgs + "/send", "{\"body\":\"unlocked from a Puddle\"}") == 200 && !has(ann.get(msgs), "while locked"));
+        CHECK(until([&] { return has(ben.get(msgs), "unlocked from a Puddle"); }, 70000));
+        CHECK(https(pond.port, "GET", "/unlock/v1?id=" + pid, "").status == 404); /* no longer locked */
+
+        /* a fresh key at each start: what was offered before doesn't do */
+        pond.down();
+        CHECK(pond.up());
+        CHECK(https(pond.port, "GET", "/unlock/v1?id=" + pid, "").body != offer.body);
+        setenv("POND_UNLOCK_SECRET", "not the secret it is wrapped for", 1);
+        CHECK(pond.ctl("unlock", &out) != 0 && has(out, "wrong"));
+        setenv("POND_UNLOCK_SECRET", "the secret pond.key is wrapped for", 1);
+        CHECK(pond.ctl("unlock", &out) == 0 && has(out, "unlocked"));
+        CHECK(until([&] { return pond.ctl("unlock", &out) != 0 && has(out, "isn't waiting"); }));
+        unsetenv("POND_UNLOCK_SECRET");
+        CHECK(until([&] { return has(list(ann), "\"status\":\"connected\""); }, 70000));
+
+        /* someone with the Pond's address, and a Pond of their own, can't make it seem locked */
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key", pond.dir + "/pond.key.mine");
+        PondKey thief;
+        std::string err;
+        CHECK(create_key(pond.dir, thief, err));
+        Unlock theirs;
+        theirs.secret = "a thief's secret, long enough";
+        CHECK(rewrap_key(pond.dir, {}, theirs, err));
+        {
+            std::ifstream f(pond.dir + "/pond.key");
+            std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            f.close();
+            for (size_t at = 0; (at = text.find(thief.id, at)) != std::string::npos;)
+                text.replace(at, 52, pid); /* it says it is this Pond */
+            std::ofstream(pond.dir + "/pond.key") << text;
+        }
+        CHECK(!pond.up() || https(pond.port, "GET", "/unlock/v1?id=" + pid, "").status != 200); /* pondd itself won't */
+        pond.down();
+        std::filesystem::rename(pond.dir + "/pond.key.mine", pond.dir + "/pond.key");
+
+        /* taken away: refused, though its Puddle still has the key */
+        CHECK(pond.ctl("key disallow " + ann_id, &out) == 0);
+        CHECK(pond.up());
+        CHECK(ann.post(P + "/unlock", "{}", &out) == 409 && has(out, "unlock_refused"));
+        CHECK(pond.ctl("key unwrap < /dev/null", &out) != 0);
+        setenv("POND_UNLOCK_SECRET", "the secret pond.key is wrapped for", 1);
+        CHECK(pond.ctl("unlock") == 0 && pond.ctl("key unwrap") == 0);
+        unsetenv("POND_UNLOCK_SECRET");
+        CHECK(until([&] { return has(list(ann), "\"status\":\"connected\"") && has(list(ben), "\"status\":\"connected\""); }, 70000));
+    }
 
     /* ---- removed by the admin ---- */
     std::string ben_id = str_of(ben.get(P), "me");

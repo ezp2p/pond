@@ -63,9 +63,9 @@ constexpr int PROTOCOL = 14; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              * 14: editing and deleting messages, and the message log ("Editing and deleting messages"): a message's
                              *    `edited`, the events `message_edited` and `message_deleted`, the permissions manage_messages and
                              *    view_message_log, and the routes under /pond/v1/channels/{channel}/messages/{message} and .../log */
-constexpr std::array<const char *, 15> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+constexpr std::array<const char *, 18> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
-                                                "message_edits"}; /* and "voice", when voice is on */
+                                                "message_edits", "addresses", "key_chain", "unlock"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -257,9 +257,21 @@ public:
     /* `timers` runs the waits for events and the watch; it must be running while those are used (pondd's main loop). */
     Service(DbPtr db, PondKey key, std::string data_dir, trantor::EventLoop *timers = nullptr);
     const PondKey &key() const { return key_; }
+    /* Unlocking a locked Pond (locked.h): whether `member` may, and whether their Puddle has given its key; and giving it. Only an
+     * operator allowed with `pondctl key allow`. */
+    Task<Answer> unlock_state(std::string member);
+    Task<Answer> unlock_key(std::string member, std::string key_hex);
     int wait_ms = 25000; /* how long events() holds a request */
     /* host[:port] invite links name (pond.yaml's `address`): set by pondd and pondctl */
     std::string link_address;
+    /* How people reach this Pond, the one to use first (pond.yaml's `address`): told to members in `pond` as {seq, list}, with a
+     * `seq` larger than the last whenever the list changes, so a Puddle never goes back to an older one (ezp2p/pond#56). The
+     * same list as before, or none, changes nothing. Their Puddles believe it as they believe everything the Pond says: by
+     * the receipt on the answer. */
+    Task<Outcome> announce_addresses(std::vector<std::string> list);
+    /* The Pond's key chain (key.h), told to members in `pond` as `keys` once it has one: an event when it isn't the one last
+     * told (ezp2p/pond#58). */
+    Task<Outcome> announce_keys();
     /* The link to give out for an invite: pond://<address>?invite=<token>&k=<the sealing key> */
     std::string invite_link(const std::string &token) const;
 
@@ -561,6 +573,7 @@ private:
     DbPtr db_;
     PondKey key_;
     std::string files_dir_, pictures_dir_;
+    std::string data_dir_;
     trantor::EventLoop *timers_;
     Keyed send_limit_{20, 200}; /* 5 a second on average, 20 at once */
     Keyed chunk_limit_{64, 50}; /* chunks sent or fetched: 20 MiB a second on average, 64 at once */

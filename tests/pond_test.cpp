@@ -1226,6 +1226,88 @@ int main()
         CHECK(pond.call(&dan, "POST", PG + SP + "/delete").status == 204);
     }
 
+    /* ---- its addresses (ezp2p/pond#56): said once there are some, with a larger seq only when they change ---- */
+    {
+        a = pond.call(&ann, "GET", "/pond/v1/info");
+        CHECK(has(a.body, "\"message_edits\",\"addresses\"") && !has(a.body, "\"addresses\":{")); /* the feature, but none named yet */
+        auto again = [&](const std::string &address) {
+            pond.down();
+            pond.write_conf("127.0.0.1", address);
+            CHECK(pond.up());
+        };
+        auto said = [&] {
+            const std::string b = pond.call(&ann, "GET", "/pond/v1/info").body;
+            const size_t i = b.find("\"addresses\":{");
+            return i == std::string::npos ? std::string() : b.substr(i + 12, b.find('}', i) - i - 11);
+        };
+        const int64_t before = num_of(a.body, "cursor");
+        again("new.example.org");
+        CHECK(until([&] { return has(said(), "[\"new.example.org\"]"); }));
+        const std::string one = said();
+        a = pond.call(&ann, "GET", "/pond/v1/events?after=" + std::to_string(before));
+        CHECK(has(a.body, "\"kind\":\"pond\"") && has(a.body, "new.example.org"));
+        again("[new.example.org]"); /* the same */
+        CHECK(pond.call(&ann, "GET", "/pond/v1/info").status == 200);
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        CHECK(said() == one);
+        again("[newer.example.org, new.example.org]");
+        CHECK(until([&] { return has(said(), "[\"newer.example.org\",\"new.example.org\"]"); }));
+        CHECK(num_of(said(), "seq") > num_of(one, "seq"));
+        std::string inv;
+        CHECK(pond.ctl("invite create 2>/dev/null", &inv) == 0 && has(inv, "pond://newer.example.org?"));
+        CHECK(pond.ctl("info", &inv) == 0 && has(inv, "also at      new.example.org"));
+    }
+
+    /* ---- replacing its key (ezp2p/pond#58): the same Pond; whoever missed it is told how, and only a member is ---- */
+    {
+        a = pond.call(&ann, "GET", "/pond/v1/info");
+        CHECK(has(a.body, "\"key_chain\"") && !has(a.body, "\"keys\":"));
+        const int64_t before = num_of(a.body, "cursor");
+        CHECK(pond.ctl("key", &out) == 0 && has(out, "a stolen key can't be replaced"));
+        CHECK(pond.ctl("key replace </dev/null 2>&1", &out) != 0 && has(out, "no backup key"));
+        CHECK(pond.ctl("key backup </dev/null 2>&1", &out) != 0 && has(out, "nothing was changed"));
+        auto typed = [&](const std::string &text, const std::string &cmd) {
+            std::ofstream(pond.db.dir + "/typed") << text;
+            return pond.ctl(cmd + " < " + pond.db.dir + "/typed", &out);
+        };
+        auto backup_of = [](const std::string &o) {
+            std::string b;
+            size_t at = o.find("shown only now:\n\n"), end = o.find("\n\nWrite", at);
+            for (char c : o.substr(at + 17, end - at - 17))
+                b += c == ' ' ? std::string() : std::string(1, c);
+            return b;
+        };
+        CHECK(typed("yes\n", "key backup") == 0);
+        const std::string backup = backup_of(out);
+        CHECK(backup.size() == 52);
+        pond.down();
+        CHECK(pond.up() && until([&] { return has(pond.call(&ann, "GET", "/pond/v1/events?after=" + std::to_string(before)).body, "pond.inception"); }));
+        CHECK(has(pond.call(&ann, "GET", "/pond/v1/info").body, "\"keys\":\""));
+        unsigned char was[32];
+        memcpy(was, pond.seal_pub, 32);
+        CHECK(typed(std::string(52, 'a') + "\nyes\n", "key replace") != 0 && has(out, "not this Pond's backup key"));
+        CHECK(typed(backup + "\nyes\n", "key replace") == 0 && backup_of(out).size() == 52 && backup_of(out) != backup);
+        pond.down();
+        CHECK(pond.up());
+        a = pond.call(&ann, "GET", "/pond/v1/info"); /* sealed to the old key */
+        CHECK(a.status == 421 && has(a.body, "key_changed") && has(a.body, "pond.rotate"));
+        a = pond.call(&ann, "POST", "/pond/v1/profile", "{}");
+        CHECK(a.status == 421);
+        Identity nobody;
+        a = pond.call(&nobody, "GET", "/pond/v1/info");
+        CHECK(a.status == 404 && !has(a.body, "keys"));
+        CHECK(pond.call(&nobody, "POST", "/pond/v1/join", join_body(nobody, "x", "N"), "*").status == 404);
+        /* the new key: what the Pond says now, and the same id */
+        CHECK(pond.ctl("info", &out) == 0 && has(out, P));
+        size_t sk = out.find("seal key");
+        CHECK(unhex(out.substr(out.find_first_not_of(' ', sk + 8), 64), pond.seal_pub, 32) && memcmp(was, pond.seal_pub, 32) != 0);
+        a = pond.call(&ann, "GET", "/pond/v1/info");
+        CHECK(a.status == 200 && has(a.body, "\"id\":\"" + P + "\"") && has(a.body, "pond.rotate"));
+        CHECK(unhex(parse(a.body)["pond"]["key"].asString(), pond_pub, 32) && receipt(a, P) == Receipt::OK);
+        std::string inv;
+        CHECK(pond.ctl("invite create 2>/dev/null", &inv) == 0 && has(inv, "&k=" + base32(pond.seal_pub, 32)));
+    }
+
     /* ---- what nobody may ask ---- */
     CHECK(pond.call(&ann, "GET", "/pond/v1/nothing").status == 404);
     CHECK(pond.call(&ann, "POST", "/pond/v1/info").status == 404);

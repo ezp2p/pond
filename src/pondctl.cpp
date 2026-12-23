@@ -5,10 +5,13 @@
 #include "db.h"
 #include "encoding.h"
 #include "key.h"
+#include "locked.h"
 #include "pond.h"
 #include "tls.h"
 
+#include <drogon/HttpClient.h>
 #include <drogon/orm/Exception.h>
+#include <trantor/net/EventLoopThread.h>
 #include <trantor/utils/Logger.h>
 
 #include <cstdio>
@@ -36,6 +39,13 @@ static const char USAGE[] =
     "  key wrap [--secret-file <file>] [--passphrase]   keep pond.key wrapped for a container secret and/or a passphrase\n"
     "  key unwrap                           keep pond.key as a plain hex line again\n"
     "    the key stays the same either way: the Pond is the same Pond. Unlocking it to rewrap: as pondd does\n"
+    "  key allow <member>                   let an operator's Puddle unlock this Pond when pondd starts locked; they then turn it on\n"
+    "                                       in their app. <member> is a user id, or part of a display name\n"
+    "  key disallow <member>                take that away\n"
+    "  unlock                               unlock a pondd that started locked, with the secret or passphrase\n"
+    "  key backup                           make the backup key, and show it once: replacing the Pond's key needs it\n"
+    "  key code                             the check code, for a member whose Puddle says this Pond can't prove itself\n"
+    "  key replace                          a new key for this Pond (the same Pond), and a new backup key; asks for the backup key\n"
     "  info                                 the Pond's id, link address, certificate and counts\n"
     "  name <name> [--description <text>]\n"
     "  icon <picture file>|off             the Pond's icon: a PNG, JPEG, GIF or WebP of at most 1 MiB\n"
@@ -214,6 +224,77 @@ static std::string read_hidden(const char *prompt)
     return out;
 }
 
+/* pondctl unlock: give a pondd that started locked (locked.h) what opens pond.key. The passphrase isn't sent: the key it gives is,
+ * sealed to the key that pondd made for this. */
+static int unlock_pondd(const Config &cfg, const Unlock &unlock)
+{
+    std::string err, kind, kw;
+    LockedKey lk;
+    if (!key_wrapped(cfg.data_dir))
+        return die("pond.key is plain: pondd never waits to be unlocked");
+    if (!wrapping_key(cfg.data_dir, unlock, kind, kw, err) || !read_locked(cfg.data_dir, lk, err))
+        return die(err);
+    std::string host = cfg.listen[0];
+    if (host == "0.0.0.0")
+        host = "127.0.0.1";
+    else if (host == "::")
+        host = "::1";
+    if (host.find(':') != std::string::npos)
+        host = "[" + host + "]";
+    trantor::EventLoopThread loop;
+    loop.run();
+    /* the certificate proves nothing here: what answers signs with the unlock key, or isn't believed */
+    auto client = drogon::HttpClient::newHttpClient("https://" + host + ":" + std::to_string(cfg.chat_port), loop.getLoop(), false, false);
+    auto ask = [&](drogon::HttpMethod m, const std::string &body) {
+        auto r = drogon::HttpRequest::newHttpRequest();
+        r->setMethod(m);
+        r->setPathEncode(false);
+        r->setPath("/unlock/v1?id=" + lk.id);
+        if (m == drogon::Post) {
+            r->setContentTypeCode(drogon::CT_APPLICATION_JSON);
+            r->setBody(body);
+        }
+        return client->sendRequest(r, 15);
+    };
+    auto [res, offer] = ask(drogon::Get, "");
+    if (res != drogon::ReqResult::Ok)
+        return die("pondd doesn't answer at " + host + ":" + std::to_string(cfg.chat_port) + ": is it running?");
+    if (offer->getStatusCode() != drogon::k200OK)
+        return die("pondd isn't waiting to be unlocked");
+    const std::string body = unlock_body(lk, offer->body(), kind, kw);
+    if (body.empty())
+        return die("what answers isn't a locked pondd with this pond.key. If the key was replaced since pondd started, restart pondd");
+    auto [res2, done] = ask(drogon::Post, body);
+    if (res2 != drogon::ReqResult::Ok || done->getStatusCode() != drogon::k204NoContent)
+        return die("pondd did not unlock");
+    printf("unlocked\n");
+    return 0;
+}
+
+/* pondctl key allow|disallow <member>: whose Puddle may unlock this Pond. Needs no key. */
+static int key_allow(const Config &cfg, bool allow, const std::string &who)
+{
+    std::string err, id = who;
+    DbPtr db = connect_db(cfg.db);
+    if (!migrate(db, err))
+        return die(err);
+    Who w;
+    if (find_member(db, who, w, err))
+        id = w.id;
+    else if (allow || !unlockers(cfg.data_dir).count(who)) /* someone who has left can still be taken out, by id */
+        return die(err);
+    if (allow && w.role != "operator")
+        return die((w.name.empty() ? id : w.name) + " is not an operator");
+    if (!allow_unlock(cfg.data_dir, id, allow, err))
+        return die(err);
+    if (allow)
+        printf("%s may unlock this Pond. They now turn it on in their app: Server Settings.\n", w.name.empty() ? id.c_str() : w.name.c_str());
+    else
+        printf("%s may no longer unlock this Pond. An old copy of pond.key could still be opened with their Puddle's key:\n"
+               "if that matters, replace the Pond's key (pondctl key replace).\n", w.name.empty() ? id.c_str() : w.name.c_str());
+    return 0;
+}
+
 /* pondctl key ...: how pond.key is kept (key.h) */
 static int key_command(const Config &cfg, const Unlock &unlock, const std::vector<std::string> &args)
 {
@@ -225,6 +306,56 @@ static int key_command(const Config &cfg, const Unlock &unlock, const std::vecto
             return die(err);
         printf("id       %s\npond.key %s\n", wrapped ? id.c_str() : k.id.c_str(),
                wrapped ? "wrapped: pondd needs its secret or passphrase to start" : "plain: anyone with a copy of the data folder has it");
+        printf("backup   %s\n", access((cfg.data_dir + "/pond.keys").c_str(), F_OK) == 0 ? "made: the key can be replaced (pondctl key replace)"
+                                                                                           : "none: a stolen key can't be replaced (pondctl key backup)");
+        for (const auto &[member, given] : unlockers(cfg.data_dir))
+            printf("unlocks  %s%s\n", member.c_str(), given ? "" : " (allowed; not turned on in their app yet)");
+        return 0;
+    }
+    if (args[0] == "code") { /* ezp2p/pond#59: which Pond, and the sealing key only it has */
+        PondKey k;
+        if (args.size() != 1)
+            return usage();
+        if (!load_key(cfg.data_dir, k, err, unlock))
+            return die(err);
+        printf("%s-%s\n", k.id.c_str(), base32(k.seal_pub, 32).c_str());
+        return 0;
+    }
+    if (args[0] == "backup" || args[0] == "replace") {
+        if (args.size() != 1)
+            return usage();
+        const bool replacing = args[0] == "replace";
+        PondKey now;
+        if (!load_key(cfg.data_dir, now, err, unlock))
+            return die(err);
+        if (replacing == now.chain.empty())
+            return die(replacing ? "this Pond has no backup key: make one first (pondctl key backup)"
+                                 : "this Pond has a backup key already; replacing the Pond's key gives a new one");
+        std::string backup, next;
+        if (replacing)
+            backup = read_hidden("backup key: ");
+        if (!make_backup_key(next))
+            return die("no randomness");
+        /* shown before anything changes: once it has, this is the only copy */
+        printf("\nThe %sbackup key, shown only now:\n\n ", replacing ? "new " : "");
+        for (size_t i = 0; i < next.size(); i += 4)
+            printf(" %s", next.substr(i, 4).c_str());
+        printf("\n\nWrite it down and keep it somewhere other than this server. Without it the Pond's key can't be replaced again.\n");
+        fflush(stdout);
+        fputs("Type yes once you have: ", stderr);
+        char line[16] = "";
+        if (!fgets(line, sizeof line, stdin) || strncmp(line, "yes", 3) != 0)
+            return die("nothing was changed");
+        if (!(replacing ? replace_key(cfg.data_dir, unlock, backup, next, err) : start_chain(cfg.data_dir, unlock, next, err)))
+            return die(err);
+        if (!replacing) {
+            printf("Done. Restart pondd, so members' Puddles hear of it.\n");
+            return 0;
+        }
+        printf("This Pond has a new key, and the same id. Restart pondd now: until then it uses the old key.\n"
+               "Invite links given out before no longer work: make new ones.\n");
+        if (key_wrapped(cfg.data_dir))
+            printf("pond.key is wrapped for what opened it just now; add any other way again with pondctl key wrap.\n");
         return 0;
     }
     Unlock ways;
@@ -287,10 +418,14 @@ int main(int argc, char **argv)
     args.erase(args.begin());
 
     trantor::Logger::setLogLevel(trantor::Logger::kWarn);
+    if (cmd == "key" && (sub == "allow" || sub == "disallow"))
+        return args.size() == 2 ? key_allow(cfg, sub == "allow", args[1]) : usage();
     /* pond.key wrapped (key.h): unlocked as pondd unlocks it */
     Unlock unlock;
     if (cmd != "init" && !unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err))
         return die(err);
+    if (cmd == "unlock")
+        return args.empty() ? unlock_pondd(cfg, unlock) : usage();
     if (cmd == "key")
         return key_command(cfg, unlock, args);
     PondKey key;
@@ -339,6 +474,8 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
         printf("name         %s\nid           %s\nseal key     %s\naddress      %s\nmembers      %s\nchannels     %s\nmessages     %s\n",
                sync_wait(svc.setting("name")).c_str(), key.id.c_str(), hex(key.seal_pub, 32).c_str(), link_address(cfg).c_str(),
                text(r[0][0]).c_str(), text(r[0][1]).c_str(), text(r[0][2]).c_str());
+        for (size_t i = 1; i < cfg.addresses.size(); i++)
+            printf("also at      %s\n", cfg.addresses[i].c_str());
         return 0;
     }
     if (cmd == "name") {
