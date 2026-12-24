@@ -110,6 +110,42 @@ void Service::following(const std::string &member, bool open)
         w->wake();
 }
 
+Task<Answer> Service::typing(std::string member, int64_t channel)
+{
+    try {
+        Result live = co_await db_->execSqlCoro("SELECT 1 FROM channels WHERE id = ? AND deleted = 0", channel);
+        const int64_t may = co_await permissions_in(member, channel);
+        if (live.empty() || !(may & VIEW_CHANNELS))
+            co_return fail(404, "no_channel");
+        if (!(may & SEND_MESSAGES) || muted_until(member) >= 0 || !typing_limit_.take(member, now_ms()))
+            co_return Answer{204, ""}; /* nobody is told, and there is nothing for the writer to do about it */
+        std::vector<std::string> here;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            const int64_t now = now_ms();
+            for (const auto &[id, seen] : seen_)
+                if (id != member && present_locked(id, now))
+                    here.push_back(id);
+        }
+        const std::string data = "{\"channel\":" + std::to_string(channel) + ",\"member\":" + jstr(member) + "}";
+        for (const std::string &to : here) {
+            if (!(co_await permissions_in(to, channel) & VIEW_CHANNELS))
+                continue;
+            std::vector<std::shared_ptr<Waiter>> wake;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                push_locked(to, "typing", data, wake);
+            }
+            for (auto &w : wake)
+                w->wake();
+        }
+        co_return Answer{204, ""};
+    } catch (const DrogonDbException &e) {
+        LOG_ERROR << "database: " << e.base().what();
+        co_return Answer{500, "{\"error\":\"database\"}"};
+    }
+}
+
 std::vector<std::string> Service::take_inbox(const std::string &member)
 {
     std::lock_guard<std::mutex> g(mu_);

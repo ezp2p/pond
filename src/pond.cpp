@@ -331,7 +331,7 @@ Task<Answer> Service::enter_once(Chain chain, std::string invite, std::string pr
         Result r = co_await tx->execSqlCoro("SELECT left_ms FROM members WHERE id = ?", chain.id);
         bool member = !r.empty() && r[0][0].isNull();
         int64_t now = now_ms();
-        Result banned = co_await tx->execSqlCoro("SELECT 1 FROM bans WHERE member = ?", chain.id);
+        Result banned = co_await tx->execSqlCoro("SELECT 1 FROM bans WHERE member = ? AND (until_ms IS NULL OR until_ms > ?)", chain.id, now);
         if (!banned.empty()) { /* answered as an invite that does not work: a ban says nothing either */
             tx->rollback();
             co_return fail(404, "not_found");
@@ -507,6 +507,12 @@ Task<Answer> Service::send(std::string member, int64_t channel, std::string in, 
             co_return fail(409, "no_files_here");
         if (!files.empty() && co_await files_max() == 0)
             co_return fail(409, "files_off");
+        if (!files.empty()) {
+            const std::string rule = co_await files_types();
+            for (const auto &f : files)
+                if (!file_type_ok(rule, f.name, f.mime))
+                    co_return fail(409, "file_type");
+        }
         tx = co_await db_->newTransactionCoro();
         std::vector<int64_t> sizes;
         for (auto &f : files) {

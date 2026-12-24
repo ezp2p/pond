@@ -43,7 +43,7 @@ enum Kind {
     ADMIN_EVENT_CREATE, ADMIN_EVENT_EDIT, ADMIN_EVENT_DELETE, ADMIN_ITEM_CREATE, ADMIN_ITEM_EDIT, ADMIN_ITEM_DELETE, ADMIN_ORDERS,
     ADMIN_STRIPE, ADMIN_APPLICATIONS, ADMIN_APPLICATION_ACCEPT, ADMIN_APPLICATION_DECLINE, ADMIN_UNMUTE,
     /* after the admin routes: these are checked by the channel's own permissions, in the Service */
-    MESSAGE_EDIT, MESSAGE_DELETE, MESSAGE_VERSIONS, MESSAGE_PURGE, MESSAGE_LOG, NONE
+    MESSAGE_EDIT, MESSAGE_DELETE, MESSAGE_VERSIONS, MESSAGE_PURGE, MESSAGE_LOG, TYPING, NONE
 };
 
 /* The routes only an operator or administrator may use (docs/design.md, "Roles"), or a member whose roles let them. */
@@ -346,6 +346,7 @@ static Kind route_of(const std::string &method, std::string_view p, int64_t &cha
     std::string_view rest = p.substr(slash);
     if (get && rest == "/messages") return HISTORY;
     if (post && rest == "/send") return SEND;
+    if (post && rest == "/typing") return TYPING;
     if (get && rest == "/log") return MESSAGE_LOG;
     if (rest.substr(0, 10) == "/messages/") {
         /* /messages/{message}/edit, /delete, /purge, /versions (docs/design.md, "Editing and deleting messages") */
@@ -655,6 +656,8 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
             co_return fail(400, "bad_query");
         co_return co_await svc_.history(sender, channel, before, (int)limit);
     }
+    case TYPING:
+        co_return co_await svc_.typing(sender, channel);
     case SEND: {
         std::string text, nonce;
         std::vector<FileRef> files;

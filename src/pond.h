@@ -42,7 +42,7 @@ constexpr int64_t EVENTS_KEEP_MS = 7LL * 24 * 3600 * 1000;
 
 /* What /pond/v1/info says this Pond speaks (docs/design.md, "Versions"). PROTOCOL counts additions within /pond/v1; a change
  * an older Puddle would misread gets a new path instead. FEATURES names the optional parts this Pond has. */
-constexpr int PROTOCOL = 14; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
+constexpr int PROTOCOL = 15; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
                              * 4: channels' `kind`, and voice channels (docs/voice.md) where `features` says `voice`;
                              * 5: sealed requests and answers, receipts v2, and `seal_key` in `pond` (the protocol's spec/09);
                              * 6: pictures, the Pond's `icon` and members' profile pictures ("Pictures");
@@ -62,10 +62,12 @@ constexpr int PROTOCOL = 14; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              *    payments ("Shop"); and moderating voice ("Voice moderation");
                              * 14: editing and deleting messages, and the message log ("Editing and deleting messages"): a message's
                              *    `edited`, the events `message_edited` and `message_deleted`, the permissions manage_messages and
-                             *    view_message_log, and the routes under /pond/v1/channels/{channel}/messages/{message} and .../log */
-constexpr std::array<const char *, 18> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+                             *    view_message_log, and the routes under /pond/v1/channels/{channel}/messages/{message} and .../log;
+                             * 15: who is typing: POST /pond/v1/channels/{channel}/typing and the event `typing`, where `features` says
+                             *    `typing` */
+constexpr std::array<const char *, 19> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
-                                                "message_edits", "addresses", "key_chain", "unlock"}; /* and "voice", when voice is on */
+                                                "message_edits", "addresses", "key_chain", "unlock", "typing"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -179,6 +181,8 @@ constexpr int64_t INVITE_EXPIRY_MAX_MS = 10LL * 366 * 24 * 3600 * 1000; /* made 
 constexpr int64_t FILE_CHUNK = 1 << 20;
 constexpr int64_t FILE_HARD_MAX = 4LL << 30;           /* 4096 chunks */
 constexpr int64_t FILES_DEFAULT_MAX = 25LL << 20;
+/* may a file of this name and declared type be sent, under `rule` (Service::files_types)? */
+bool file_type_ok(const std::string &rule, const std::string &name, const std::string &mime);
 constexpr size_t FILES_PER_MESSAGE = 10;
 constexpr size_t FILE_NAME_MAX = 255;                  /* bytes */
 constexpr size_t FILE_MIME_MAX = 127;
@@ -286,6 +290,8 @@ public:
     Task<Answer> keys(std::string member, Chain chain);
     Task<Answer> info(std::string member);
     Task<Answer> history(std::string member, int64_t channel, int64_t before, int limit);
+    /* `member` is writing in `channel`: those following who may see it hear so (event `typing`, kept nowhere) */
+    Task<Answer> typing(std::string member, int64_t channel);
     Task<Answer> send(std::string member, int64_t channel, std::string text, std::string nonce, std::vector<FileRef> files = {});
     /* Editing and deleting messages (messages.cpp; docs/design.md, "Editing and deleting messages"). Its author changes its text
      * and drops some of its files (`keep`: the ids of those it keeps, in its order); its author, or whoever may manage messages in
@@ -449,7 +455,12 @@ public:
     Task<Outcome> offer_role(std::string id, Role role);
     /* Set their role at once: for taking one away (or giving one without asking, which pondctl does not offer). */
     Task<Outcome> set_role(std::string id, Role role, std::string by);
-    Task<Outcome> ban(std::string id, std::string reason, std::string by);
+    /* `until`: when it ends (ms), 0 for never */
+    Task<Outcome> ban(std::string id, std::string reason, std::string by, int64_t until = 0);
+    /* every ban in force, one JSON object a line: {member, reason, until} */
+    Task<std::string> bans_export();
+    /* bans from such lines: each is applied, its member removed if here (never an operator); `done` counts them */
+    Task<Outcome> bans_import(std::string lines, std::string by, int &done);
     Task<Outcome> unban(std::string id, std::string by);
     /* Record an admin action. */
     Task<> log_admin(std::string by, std::string action, std::string target, std::string detail);
@@ -460,6 +471,13 @@ public:
     Task<Outcome> set_icon(std::optional<std::string> hash, std::string which = "icon");
     /* `bytes` 0 turns files off. */
     Task<Outcome> set_files_max(int64_t bytes);
+    /* A limit on everything members' files take together (0: none): past it the oldest go, their messages staying */
+    Task<int64_t> files_total();
+    Task<Outcome> set_files_total(int64_t bytes);
+    Task<> trim_files();
+    /* Which files members may send: "" any, "allow:<list>" or "deny:<list>", a list of ".ext", "type/sub" or "type/" and a star */
+    Task<std::string> files_types();
+    Task<Outcome> set_files_types(std::string rule);
     /* pondctl message show|delete|purge: a message, with every text it had and where its files are on disk; deleted as a
      * moderator would; or erased for good (deleted first if it was not) */
     Task<Outcome> message_show(int64_t message, std::shared_ptr<std::string> out);
@@ -532,6 +550,7 @@ private:
     /* a request for events from `member` begins (open) or ends */
     void following(const std::string &member, bool open);
     std::vector<std::string> take_inbox(const std::string &member);
+    Keyed typing_limit_{3, 500}; /* one every two seconds on average, three at once */
     void forget_dms(const std::string &member);
     Task<std::string> may_write(std::string from, std::string to);
     Task<Answer> enter(Chain chain, std::string invite, std::string profile);

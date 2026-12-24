@@ -4,6 +4,7 @@
 
 #include "harness.h"
 
+#include <fstream>
 #include <algorithm>
 #include <thread>
 #include <map>
@@ -258,7 +259,7 @@ int main()
 
     a = pond.call(&ann, "GET", "/pond/v1/info");
     CHECK(a.status == 200 && has(a.body, "Ann B"));
-    CHECK(num_of(a.body, "protocol") == 14 && has(a.body, "\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
+    CHECK(num_of(a.body, "protocol") == 15 && has(a.body, "\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
     CHECK(receipt(a, P) == Receipt::OK);
     Reply b;
     /* no receipt for what anyone may be told: a failed check, a join that did not work */
@@ -447,6 +448,35 @@ int main()
         for (int i = 0; i < 11; i++)
             many += std::string(i ? "," : "") + "{\"id\":\"" + fid + "\",\"name\":\"a\",\"mime\":\"x/y\"}";
         CHECK(pond.call(&ann, "POST", send, many + "]}").status == 400);
+
+        /* which kinds may be sent */
+        const std::string pdf = "{\"files\":[{\"id\":\"" + fid + "\",\"name\":\"A.PDF\",\"mime\":\"application/pdf\"}]}";
+        const std::string exe = "{\"files\":[{\"id\":\"" + fid + "\",\"name\":\"a.exe\",\"mime\":\"x/y\"}]}";
+        CHECK(pond.ctl("files types allow 'image/*,.pdf'") == 0);
+        a = pond.call(&ann, "POST", send, exe);
+        CHECK(a.status == 409 && has(a.body, "file_type"));
+        CHECK(pond.call(&ann, "POST", send, pdf).status == 200);
+        CHECK(pond.ctl("files types deny .pdf") == 0);
+        CHECK(has(pond.call(&ann, "POST", send, pdf).body, "file_type"));
+        CHECK(pond.ctl("files types deny nonsense") != 0);
+        CHECK(pond.ctl("files types any") == 0 && pond.call(&ann, "POST", send, exe).status == 200);
+
+        /* a total: the oldest go, the messages stay, and the same file may be sent again */
+        CHECK(pond.ctl("files total 1M") == 0);
+        CHECK(pond.call(&dan, "GET", F + "/chunks/0").status == 404);
+        CHECK(has(pond.call(&dan, "GET", "/pond/v1/channels/" + ch + "/messages").body, fid));
+        CHECK(pond.call(&ann, "POST", F, begin).status == 413); /* larger than everything may be */
+        CHECK(pond.ctl("files total off") == 0);
+        CHECK(has(pond.call(&ann, "POST", F, begin).body, "\"missing\":[0,1,2]"));
+
+        /* who is typing: told to those following, not to the one writing */
+        CHECK(pond.call(&dan, "GET", "/pond/v1/info").status == 200);
+        const int64_t c = num_of(pond.call(&dan, "GET", "/pond/v1/info").body, "cursor");
+        pond.call(&dan, "GET", "/pond/v1/events?after=" + std::to_string(c)); /* Dan is following */
+        CHECK(pond.call(&ann, "POST", "/pond/v1/channels/" + ch + "/typing").status == 204);
+        CHECK(has(pond.call(&dan, "GET", "/pond/v1/events?after=" + std::to_string(c)).body,
+                  "{\"kind\":\"typing\",\"data\":{\"channel\":" + ch + ",\"member\":\"" + ann.id + "\"}}"));
+        CHECK(pond.call(&ann, "POST", "/pond/v1/channels/999999/typing").status == 404);
     }
 
     /* ---- roles: offered from pondctl, accepted in the app; rank decides who may act on whom ---- */
@@ -503,6 +533,23 @@ int main()
         CHECK(pond.ctl("member bans", &out) == 0 && has(out, eve.id) && has(out, "spam"));
         CHECK(pond.call(&dan, "POST", "/pond/v1/admin/bans/" + eve.id + "/unban").status == 204);
         CHECK(pond.call(&dan, "POST", "/pond/v1/admin/bans/" + eve.id + "/unban").status == 404);
+        CHECK(pond.call(&eve, "POST", "/pond/v1/join", join_body(eve, invite(pond, ""), "Eve"), "*").status == 200);
+
+        /* a ban for a time, and the list of them taken out and put back */
+        CHECK(pond.ctl("member ban " + eve.id + " --for 1h --reason cool-off") == 0);
+        CHECK(pond.call(&eve, "POST", "/pond/v1/join", join_body(eve, invite(pond, ""), "Eve"), "*").status == 404);
+        CHECK(pond.ctl("member bans", &out) == 0 && has(out, "until"));
+        CHECK(pond.ctl("member bans export", &out) == 0 && has(out, "\"member\":\"" + eve.id + "\"") && has(out, "cool-off"));
+        const std::string list = pond.conf + ".bans";
+        std::ofstream(list) << out;
+        CHECK(pond.ctl("member unban " + eve.id) == 0);
+        CHECK(pond.ctl("member bans import " + list, &out) == 0 && has(out, "1 ban"));
+        CHECK(pond.call(&eve, "POST", "/pond/v1/join", join_body(eve, invite(pond, ""), "Eve"), "*").status == 404);
+        std::ofstream(list) << "{\"member\":\"" << eve.id << "\",\"until\":1}\nnot a ban\n";
+        CHECK(pond.ctl("member bans import " + list) != 0);
+        CHECK(pond.ctl("member unban " + eve.id) == 0);
+        std::ofstream(list) << "{\"member\":\"" << eve.id << "\",\"reason\":\"old\",\"until\":1}\n"; /* over already */
+        CHECK(pond.ctl("member bans import " + list, &out) == 0 && has(out, "0 ban"));
         CHECK(pond.call(&eve, "POST", "/pond/v1/join", join_body(eve, invite(pond, ""), "Eve"), "*").status == 200);
         CHECK(pond.call(&ann, "POST", "/pond/v1/admin/members/" + eve.id + "/remove").status == 204); /* a kick: back with an invite */
         CHECK(pond.call(&eve, "POST", "/pond/v1/join", join_body(eve, invite(pond, ""), "Eve"), "*").status == 200);
@@ -704,7 +751,7 @@ int main()
         /* taking a role away, and the record */
         CHECK(pond.ctl("member role " + ann.id + " member --yes") == 0);
         CHECK(pond.call(&ann, "GET", "/pond/v1/admin/bans").status == 404);
-        CHECK(pond.ctl("log", &out) == 0 && has(out, "offer_role") && has(out, "accept_role") && has(out, "ban") && has(out, "channel_create"));
+        CHECK(pond.ctl("log 200", &out) == 0 && has(out, "offer_role") && has(out, "accept_role") && has(out, "ban") && has(out, "channel_create"));
     }
 
     /* ---- roles for channels, and the channels' order (docs/design.md, "Roles for channels") ---- */
@@ -972,7 +1019,7 @@ int main()
         /* ---- editing and deleting messages, and the message log (protocol 14, docs/design.md, "Editing and deleting messages") ---- */
         {
             a = pond.call(&kim, "GET", "/pond/v1/info");
-            CHECK(has(a.body, "\"protocol\":14") && has(a.body, "\"message_edits\""));
+            CHECK(has(a.body, "\"protocol\":15") && has(a.body, "\"message_edits\""));
             const int64_t gen = channel_id(kim, "general");
             const std::string GC = "/pond/v1/channels/" + std::to_string(gen);
             /* a small file, sent whole, for a message to carry */

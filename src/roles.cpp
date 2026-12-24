@@ -8,6 +8,8 @@
 #include "json.h"
 #include "text.h"
 
+#include <json/json.h>
+#include <sstream>
 #include <openssl/crypto.h>
 #include <trantor/utils/Logger.h>
 #include <drogon/orm/Exception.h>
@@ -200,7 +202,7 @@ Task<Outcome> Service::set_role(std::string id, Role role, std::string by)
 
 /* ---- bans ---- */
 
-Task<Outcome> Service::ban(std::string id, std::string reason, std::string by)
+Task<Outcome> Service::ban(std::string id, std::string reason, std::string by, int64_t until)
 {
     std::string why;
     if (!clean_text(reason, BAN_REASON_MAX, false, why))
@@ -209,9 +211,11 @@ Task<Outcome> Service::ban(std::string id, std::string reason, std::string by)
         Result known = co_await db_->execSqlCoro("SELECT 1 FROM members WHERE id = ?", id);
         if (known.empty())
             co_return "no member " + id + " has ever joined";
-        co_await db_->execSqlCoro("INSERT INTO bans (member, by_who, reason, ts_ms) VALUES (?, ?, ?, ?)"
-                                  " ON DUPLICATE KEY UPDATE by_who = VALUES(by_who), reason = VALUES(reason), ts_ms = VALUES(ts_ms)",
-                                  id, by, why, now_ms());
+        const std::optional<int64_t> ends = until ? std::optional<int64_t>(until) : std::nullopt;
+        co_await db_->execSqlCoro("INSERT INTO bans (member, by_who, reason, ts_ms, until_ms) VALUES (?, ?, ?, ?, ?)"
+                                  " ON DUPLICATE KEY UPDATE by_who = VALUES(by_who), reason = VALUES(reason), ts_ms = VALUES(ts_ms),"
+                                  " until_ms = VALUES(until_ms)",
+                                  id, by, why, now_ms(), ends);
     } catch (const DrogonDbException &e) {
         co_return std::string("the database refused it: ") + e.base().what();
     }
@@ -231,6 +235,67 @@ Task<Outcome> Service::unban(std::string id, std::string by)
         co_return std::string("the database refused it: ") + e.base().what();
     }
     co_await log_admin(by, "unban", id, "");
+    co_return "";
+}
+
+Task<std::string> Service::bans_export()
+{
+    Result r = co_await db_->execSqlCoro("SELECT member, reason, until_ms FROM bans WHERE until_ms IS NULL OR until_ms > ? ORDER BY ts_ms",
+                                         now_ms());
+    std::string out;
+    for (const auto &row : r)
+        out += "{\"member\":" + jstr(text(row[0])) + ",\"reason\":" + jstr(text(row[1])) +
+               ",\"until\":" + (row[2].isNull() ? std::string("null") : std::to_string(num(row[2]))) + "}\n";
+    co_return out;
+}
+
+Task<Outcome> Service::bans_import(std::string lines, std::string by, int &done)
+{
+    /* all read before any is applied, so a bad file changes nothing */
+    struct Ban {
+        std::string member, reason;
+        int64_t until;
+    };
+    std::vector<Ban> bans;
+    std::istringstream in(lines);
+    std::string line;
+    for (int n = 1; std::getline(in, line); n++) {
+        if (line.find_first_not_of(" \t\r") == std::string::npos)
+            continue;
+        Json::Value v;
+        std::istringstream one(line);
+        std::string err, why;
+        if (!Json::parseFromStream(Json::CharReaderBuilder(), one, &v, &err) || !v.isObject() || !v["member"].isString() ||
+            !(v["reason"].isNull() || v["reason"].isString()) || !(v["until"].isNull() || v["until"].isInt64()))
+            co_return "line " + std::to_string(n) + " is not a ban";
+        Ban b{v["member"].asString(), v["reason"].isString() ? v["reason"].asString() : "", v["until"].isNull() ? 0 : v["until"].asInt64()};
+        if (b.member.size() != 52 || b.member.find_first_not_of("abcdefghijklmnopqrstuvwxyz234567") != std::string::npos ||
+            !clean_text(b.reason, BAN_REASON_MAX, false, why))
+            co_return "line " + std::to_string(n) + " is not a ban";
+        b.reason = why;
+        bans.push_back(std::move(b));
+    }
+    done = 0;
+    try {
+        for (const auto &b : bans) {
+            if (b.until && b.until <= now_ms())
+                continue;
+            const Powers p = co_await powers(b.member);
+            if (p.rank == Role::OPERATOR)
+                continue;
+            const std::optional<int64_t> ends = b.until ? std::optional<int64_t>(b.until) : std::nullopt;
+            co_await db_->execSqlCoro("INSERT INTO bans (member, by_who, reason, ts_ms, until_ms) VALUES (?, ?, ?, ?, ?)"
+                                      " ON DUPLICATE KEY UPDATE reason = VALUES(reason), until_ms = VALUES(until_ms)",
+                                      b.member, by, b.reason, now_ms(), ends);
+            Outcome o = co_await remove_member(b.member);
+            if (!o.empty())
+                co_return o;
+            done++;
+        }
+    } catch (const DrogonDbException &e) {
+        co_return std::string("the database refused it: ") + e.base().what();
+    }
+    co_await log_admin(by, "ban_import", "", std::to_string(done));
     co_return "";
 }
 
@@ -363,7 +428,8 @@ Task<Answer> Service::admin_bans()
 {
     try {
         Result r = co_await db_->execSqlCoro("SELECT b.member, b.by_who, b.reason, b.ts_ms, m.profile FROM bans b"
-                                             " LEFT JOIN members m ON m.id = b.member ORDER BY b.ts_ms DESC");
+                                             " LEFT JOIN members m ON m.id = b.member WHERE b.until_ms IS NULL OR b.until_ms > ? ORDER BY b.ts_ms DESC",
+                                             now_ms());
         std::string out = "{\"bans\":[";
         for (size_t i = 0; i < r.size(); i++)
             out += std::string(i ? "," : "") + "{\"member\":" + jstr(text(r[i][0])) + ",\"by\":" + jstr(text(r[i][1])) +

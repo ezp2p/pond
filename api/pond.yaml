@@ -120,8 +120,21 @@ paths:
               schema: { $ref: "#/components/schemas/Message" }
         "400": { description: "`bad_text`, `bad_file` (a name with a folder in it, a preview that is not base64...), `too_many_files`" }
         "404": { description: "No such channel (`no_channel`)" }
-        "409": { description: "`no_file`, with `file`: one of the files is not here whole; `files_off`: the Pond takes no files; `muted`, with `until` (ms, or null until unmuted): an operator or administrator muted the sender" }
+        "409": { description: "`no_file`, with `file`: one of the files is not here whole; `files_off`: the Pond takes no files; `file_type`: it does not take files of that kind; `muted`, with `until` (ms, or null until unmuted): an operator or administrator muted the sender" }
         "429": { description: "Too many (`slow_down`)" }
+  /pond/v1/channels/{channel}/typing:
+    post:
+      summary: Say that the member is writing (protocol 15, feature `typing`)
+      description: |
+        No body. Those whose Puddle is following the events now, and who may see the channel, are given
+        `{"kind": "typing", "data": {"channel": N, "member": "..."}}`. It is kept nowhere and has no id. A Puddle sends it at most
+        every few seconds while its owner writes, and shows it for a few seconds. The Pond passes on no more than one in two
+        seconds (bursts of three), and none from someone muted or who may not send there; the answer is `204` either way.
+      parameters:
+        - { $ref: "#/components/parameters/Channel" }
+      responses:
+        "204": { description: Passed on, or quietly not }
+
   /pond/v1/channels/{channel}/messages/{message}/edit:
     post:
       summary: Edit one's own message (protocol 14, feature `message_edits`; docs/design.md, "Editing and deleting messages")

@@ -86,6 +86,8 @@ Task<Answer> Service::file_begin(std::string member, std::string id, int64_t siz
         int64_t max = co_await files_max();
         if (max == 0)
             co_return fail(409, "files_off");
+        if (const int64_t total = co_await files_total(); total > 0 && total < max)
+            max = total; /* a file that could not be kept at all is not taken */
         if (size < 1 || size > max)
             co_return Answer{413, "{\"error\":\"too_large\",\"max\":" + std::to_string(max) + "}"};
         int64_t count = chunk_count(size);
@@ -265,6 +267,7 @@ Task<> Service::sweep_files()
     }
     if (gone)
         LOG_INFO << "let go of " << gone << " file(s) no message carries";
+    co_await trim_files();
 }
 
 Task<Outcome> Service::set_files_max(int64_t bytes)
@@ -284,6 +287,107 @@ Task<Outcome> Service::set_files_max(int64_t bytes)
     } catch (const DrogonDbException &e) {
         if (tx)
             tx->rollback();
+        co_return std::string("the database refused it: ") + e.base().what();
+    }
+}
+
+Task<int64_t> Service::files_total()
+{
+    Result r = co_await db_->execSqlCoro("SELECT value FROM settings WHERE name = 'files.total'");
+    co_return r.empty() ? 0 : strtoll(text(r[0][0]).c_str(), nullptr, 10);
+}
+
+Task<Outcome> Service::set_files_total(int64_t bytes)
+{
+    if (bytes < 0)
+        co_return "a size is not negative";
+    try {
+        co_await db_->execSqlCoro("REPLACE INTO settings (name, value) VALUES ('files.total', ?)", std::to_string(bytes));
+        co_await trim_files();
+        co_return "";
+    } catch (const DrogonDbException &e) {
+        co_return std::string("the database refused it: ") + e.base().what();
+    }
+}
+
+/* Over the total, the oldest files messages carry go until it fits. Their messages stay and say the file is gone, and sending
+ * it again brings it back. A page's files (its pictures) are the Pond's own and stay. */
+Task<> Service::trim_files()
+{
+    const int64_t total = co_await files_total();
+    if (total <= 0)
+        co_return;
+    int64_t kept = (co_await files_usage()).second;
+    if (kept <= total)
+        co_return;
+    Result r = co_await db_->execSqlCoro("SELECT id, size FROM files f WHERE whole = 1 AND NOT EXISTS"
+                                         " (SELECT 1 FROM page_files pf WHERE pf.file = f.id) ORDER BY created_ms LIMIT 1000");
+    int gone = 0;
+    for (size_t i = 0; i < r.size() && kept > total; i++) {
+        const std::string id = text(r[i][0]);
+        co_await db_->execSqlCoro("DELETE FROM files WHERE id = ?", id);
+        unlink(file_path(id, false).c_str());
+        kept -= num(r[i][1]);
+        gone++;
+    }
+    if (gone)
+        LOG_INFO << "over the total for files: let go of the " << gone << " oldest";
+}
+
+bool file_type_ok(const std::string &rule, const std::string &name, const std::string &mime)
+{
+    if (rule.empty())
+        return true;
+    const bool allow = rule.rfind("allow:", 0) == 0;
+    std::string lower = name;
+    for (char &c : lower)
+        c = (char)tolower((unsigned char)c);
+    bool listed = false;
+    for (size_t at = rule.find(':') + 1; at < rule.size();) {
+        size_t end = rule.find(',', at);
+        if (end == std::string::npos)
+            end = rule.size();
+        const std::string t = rule.substr(at, end - at);
+        at = end + 1;
+        if (t.size() > 1 && t[0] == '.')
+            listed = listed || (lower.size() >= t.size() && lower.compare(lower.size() - t.size(), t.size(), t) == 0);
+        else if (t.size() > 2 && t.compare(t.size() - 2, 2, "/*") == 0)
+            listed = listed || mime.compare(0, t.size() - 1, t, 0, t.size() - 1) == 0;
+        else
+            listed = listed || mime == t;
+    }
+    return listed == allow;
+}
+
+Task<std::string> Service::files_types()
+{
+    Result r = co_await db_->execSqlCoro("SELECT value FROM settings WHERE name = 'files.types'");
+    co_return r.empty() ? std::string() : text(r[0][0]);
+}
+
+Task<Outcome> Service::set_files_types(std::string rule)
+{
+    for (char &c : rule)
+        c = (char)tolower((unsigned char)c);
+    if (!rule.empty()) {
+        const size_t colon = rule.find(':');
+        const std::string how = rule.substr(0, colon);
+        if ((how != "allow" && how != "deny") || colon == std::string::npos || colon + 1 == rule.size() || rule.size() > 2000)
+            co_return "say allow or deny, and a list like image/*,.pdf";
+        for (size_t at = colon + 1; at <= rule.size();) {
+            size_t end = rule.find(',', at);
+            if (end == std::string::npos)
+                end = rule.size();
+            const std::string t = rule.substr(at, end - at);
+            if (t.size() < 2 || (t[0] != '.' && t.find('/') == std::string::npos) || t.find(' ') != std::string::npos)
+                co_return "\"" + t + "\" is not a kind of file: use .ext, type/sub or type/*";
+            at = end + 1;
+        }
+    }
+    try {
+        co_await db_->execSqlCoro("REPLACE INTO settings (name, value) VALUES ('files.types', ?)", rule);
+        co_return "";
+    } catch (const DrogonDbException &e) {
         co_return std::string("the database refused it: ") + e.base().what();
     }
 }

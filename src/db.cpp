@@ -152,6 +152,11 @@ static const char *const STEPS[][16] = {
         "ALTER TABLE events ADD COLUMN message BIGINT NULL, ADD KEY (message)",
         nullptr,
     },
+    {
+        /* a ban may end */
+        "ALTER TABLE bans ADD COLUMN until_ms BIGINT NULL",
+        nullptr,
+    },
 };
 
 /* A password in a connection string: quoted, with backslashes and quotes escaped. Drogon's parser takes a quoted value to run

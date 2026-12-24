@@ -61,9 +61,12 @@ static const char USAGE[] =
     "  member offer <member> operator|administrator [--yes]   offer a role; they accept it in their app\n"
     "  member role <member> member|administrator              take a role away (or lower it) at once\n"
     "  member remove <member>\n"
-    "  member ban <member> [--reason <text>]                  remove them, and refuse them if they join again\n"
+    "  member ban <member> [--reason <text>] [--for 7d]       remove them, and refuse them if they join again (--for: until then,\n"
+    "                                                         like an invite's --expires; without it, until unbanned)\n"
     "  member unban <user id>\n"
     "  member bans\n"
+    "  member bans export                                     the bans in force, one a line, to keep or give another Pond\n"
+    "  member bans import <file>|-                            apply such a list\n"
     "  log [N]                                                the last N admin actions (20)\n"
     "  message show <id>                    a message, with every text it had, and where its files are\n"
     "  message delete <id>                  take it out of the channel; it stays in the message log\n"
@@ -71,6 +74,8 @@ static const char USAGE[] =
     "    <member> is a user id, or part of a member's display name\n"
     "  files                                the largest file members may send, and the room files take\n"
     "  files max-size <size>|off            e.g. 25M, 1G, 500K; off stops members sending files\n"
+    "  files total <size>|off               the room all files may take; past it the oldest go (their messages stay)\n"
+    "  files types allow|deny <list>        which files members may send: .pdf,image/*,video/mp4 (\"files types any\" for all)\n"
     "  dms                                  whether members may write to each other here, and the largest file\n"
     "  dms on|off                           direct messages between members (relayed, never kept)\n"
     "  dms files max-size <size>|off        the largest file a direct message may carry\n";
@@ -572,8 +577,22 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
             auto [count, bytes] = sync_wait(svc.files_usage());
             printf("largest file  %s\nkept         %lld file(s), %s\n", max ? size_text(max).c_str() : "off (members cannot send files)",
                    (long long)count, size_text(bytes).c_str());
+            const int64_t total = sync_wait(svc.files_total());
+            const std::string rule = sync_wait(svc.files_types());
+            printf("total         %s\n", total ? size_text(total).c_str() : "no limit");
+            printf("kinds         %s\n", rule.empty() ? "any" : rule.c_str());
             return 0;
         }
+        if (sub == "total" && args.size() == 1) {
+            int64_t b = parse_size(args[0]);
+            if (b < 0)
+                return die("a size is like 25M, 1G or 500K, or off");
+            return done(sync_wait(svc.set_files_total(b)));
+        }
+        if (sub == "types" && args.size() == 1 && args[0] == "any")
+            return done(sync_wait(svc.set_files_types("")));
+        if (sub == "types" && args.size() == 2)
+            return done(sync_wait(svc.set_files_types(args[0] + ":" + args[1])));
         if (sub == "max-size" && args.size() == 1) {
             int64_t b = parse_size(args[0]);
             if (b < 0)
@@ -604,7 +623,7 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
     if (cmd == "member") {
         if (!args.empty())
             args.erase(args.begin());
-        std::string reason;
+        std::string reason, lasting;
         bool flag_yes = false;
         for (auto it = args.begin(); it != args.end();)
             if (*it == "--yes") {
@@ -613,7 +632,7 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
             } else {
                 ++it;
             }
-        if (!options(args, {{"--reason", &reason}}))
+        if (!options(args, {{"--reason", &reason}, {"--for", &lasting}}))
             return usage();
         if (sub == "list" && args.empty()) {
             Result r = db->execSqlSync("SELECT id, JSON_VALUE(profile, '$.display_name'), joined_ms, role FROM members WHERE left_ms IS NULL"
@@ -623,12 +642,34 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
                        text(row[3]).c_str(), when(num(row[2])).c_str());
             return 0;
         }
+        if (sub == "bans" && args.size() == 1 && args[0] == "export") {
+            const std::string out = sync_wait(svc.bans_export());
+            fputs(out.c_str(), stdout);
+            return 0;
+        }
+        if (sub == "bans" && args.size() == 2 && args[0] == "import") {
+            std::ifstream file;
+            if (args[1] != "-") {
+                file.open(args[1]);
+                if (!file)
+                    return die("cannot read " + args[1]);
+            }
+            std::stringstream all;
+            all << (args[1] == "-" ? std::cin.rdbuf() : file.rdbuf());
+            int applied = 0;
+            Outcome o = sync_wait(svc.bans_import(all.str(), "pondctl", applied));
+            if (o.empty())
+                printf("%d ban(s) applied\n", applied);
+            return done(o);
+        }
         if (sub == "bans" && args.empty()) {
-            Result r = db->execSqlSync("SELECT b.member, JSON_VALUE(m.profile, '$.display_name'), b.by_who, b.reason, b.ts_ms FROM bans b"
-                                       " LEFT JOIN members m ON m.id = b.member ORDER BY b.ts_ms");
+            Result r = db->execSqlSync("SELECT b.member, JSON_VALUE(m.profile, '$.display_name'), b.by_who, b.reason, b.ts_ms, b.until_ms FROM bans b"
+                                       " LEFT JOIN members m ON m.id = b.member WHERE b.until_ms IS NULL OR b.until_ms > ?"
+                                       " ORDER BY b.ts_ms", now_ms());
             for (const auto &row : r)
-                printf("%s  %-24s banned %s by %s%s\n", text(row[0]).c_str(), row[1].isNull() ? "(no profile)" : text(row[1]).c_str(),
-                       when(num(row[4])).c_str(), text(row[2]).substr(0, 12).c_str(), text(row[3]).empty() ? "" : (": " + text(row[3])).c_str());
+                printf("%s  %-24s banned %s by %s%s%s\n", text(row[0]).c_str(), row[1].isNull() ? "(no profile)" : text(row[1]).c_str(),
+                       when(num(row[4])).c_str(), text(row[2]).substr(0, 12).c_str(),
+                       row[5].isNull() ? "" : (" until " + when(num(row[5]))).c_str(), text(row[3]).empty() ? "" : (": " + text(row[3])).c_str());
             return 0;
         }
         if (sub == "unban" && args.size() == 1)
@@ -662,9 +703,12 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
             return done(sync_wait(svc.set_role(w.id, *role, "pondctl")));
         }
         if ((sub == "remove" || sub == "ban") && args.size() == 1) {
+            const int64_t until = lasting.empty() ? 0 : parse_expiry(lasting);
+            if (!lasting.empty() && (sub != "ban" || until <= now_ms()))
+                return die("--for is like 7d, 24h, 90m or a date to come (YYYY-MM-DD), and goes with ban");
             if (!find_member(db, args[0], w, why)) {
                 if (sub == "ban" && args[0].size() == 52) /* someone who has left can still be banned, by id */
-                    return done(sync_wait(svc.ban(args[0], reason, "pondctl")));
+                    return done(sync_wait(svc.ban(args[0], reason, "pondctl", until)));
                 return die(why);
             }
             if (sub == "remove") {
@@ -673,7 +717,7 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
                     sync_wait(svc.log_admin("pondctl", "remove", w.id, ""));
                 return done(o);
             }
-            return done(sync_wait(svc.ban(w.id, reason, "pondctl")));
+            return done(sync_wait(svc.ban(w.id, reason, "pondctl", until)));
         }
         return usage();
     }
