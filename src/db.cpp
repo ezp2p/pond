@@ -168,6 +168,11 @@ static const char *const STEPS[][16] = {
         "ALTER TABLE bans ADD COLUMN until_ms BIGINT NULL",
         nullptr,
     },
+    {
+        /* a picture's thumbnail (docs/design.md, "Thumbnails"): a file the message carries beside it */
+        "ALTER TABLE message_files ADD COLUMN thumb CHAR(64) NULL, ADD COLUMN thumb_size BIGINT NULL, ADD KEY (thumb)",
+        nullptr,
+    },
 };
 
 /* A password in a connection string: quoted, with backslashes and quotes escaped. Drogon's parser takes a quoted value to run

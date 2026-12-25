@@ -34,7 +34,7 @@ static Answer server_error(const DrogonDbException &e)
     return fail(500, "database");
 }
 
-static bool id_ok(const std::string &id)
+bool file_id_ok(const std::string &id)
 {
     if (id.size() != 64)
         return false;
@@ -80,7 +80,7 @@ Task<int64_t> Service::files_max()
 
 Task<Answer> Service::file_begin(std::string member, std::string id, int64_t size, std::string hashes)
 {
-    if (!id_ok(id))
+    if (!file_id_ok(id))
         co_return fail(400, "bad_file");
     try {
         int64_t max = co_await files_max();
@@ -123,7 +123,7 @@ Task<Answer> Service::file_begin(std::string member, std::string id, int64_t siz
 
 Task<Answer> Service::file_put(std::string member, std::string id, int64_t n, std::string bytes)
 {
-    if (!id_ok(id))
+    if (!file_id_ok(id))
         co_return fail(400, "bad_file");
     if (!chunk_limit_.take(member, now_ms()))
         co_return fail(429, "slow_down");
@@ -178,7 +178,7 @@ Task<bool> Service::may_read(std::string member, std::string id)
 {
     Result r = co_await db_->execSqlCoro(
         "SELECT 1 FROM files f WHERE f.id = ? AND f.whole = 1 AND (f.uploader = ? OR EXISTS (SELECT 1 FROM message_files mf"
-        " JOIN messages m ON m.id = mf.message JOIN channels c ON c.id = m.channel WHERE mf.file = f.id AND c.deleted = 0"
+        " JOIN messages m ON m.id = mf.message JOIN channels c ON c.id = m.channel WHERE (mf.file = f.id OR mf.thumb = f.id) AND c.deleted = 0"
         /* a message that is still there, and still carries it (docs/design.md, "Editing and deleting messages") */
         " AND m.deleted_ms IS NULL AND mf.removed_ms IS NULL"
         /* in a channel they may see (docs/design.md, "Roles for channels") */
@@ -192,7 +192,7 @@ Task<bool> Service::may_read(std::string member, std::string id)
         co_return true;
     /* one a deleted message carried, or an edit dropped: to those who may view the message log in its channel */
     Result logged = co_await db_->execSqlCoro("SELECT DISTINCT m.channel FROM message_files mf JOIN messages m ON m.id = mf.message"
-                                              " JOIN files f ON f.id = mf.file WHERE mf.file = ? AND f.whole = 1",
+                                              " JOIN files f ON f.id = ? WHERE (mf.file = f.id OR mf.thumb = f.id) AND f.whole = 1",
                                               id);
     for (const auto &row : logged) {
         const int64_t may = co_await permissions_in(member, num(row[0]));
@@ -204,7 +204,7 @@ Task<bool> Service::may_read(std::string member, std::string id)
 
 Task<Answer> Service::file_chunks(std::string member, std::string id)
 {
-    if (!id_ok(id))
+    if (!file_id_ok(id))
         co_return fail(404, "no_file");
     try {
         if (!co_await may_read(member, id))
@@ -220,7 +220,7 @@ Task<Answer> Service::file_chunks(std::string member, std::string id)
 
 Task<Answer> Service::file_chunk(std::string member, std::string id, int64_t n)
 {
-    if (!id_ok(id))
+    if (!file_id_ok(id))
         co_return fail(404, "no_file");
     if (!chunk_limit_.take(member, now_ms()))
         co_return fail(429, "slow_down");
@@ -251,14 +251,15 @@ Task<Answer> Service::file_chunk(std::string member, std::string id, int64_t n)
 Task<> Service::sweep_files()
 {
     Result r = co_await db_->execSqlCoro("SELECT id FROM files f WHERE created_ms < ? AND NOT EXISTS"
-                                         " (SELECT 1 FROM message_files mf WHERE mf.file = f.id) AND NOT EXISTS (SELECT 1 FROM page_files pf WHERE pf.file = f.id) LIMIT 1000",
+                                         " (SELECT 1 FROM message_files mf WHERE mf.file = f.id) AND NOT EXISTS (SELECT 1 FROM message_files mt WHERE mt.thumb = f.id)"
+                                         " AND NOT EXISTS (SELECT 1 FROM page_files pf WHERE pf.file = f.id) LIMIT 1000",
                                          now_ms() - FILE_UNSENT_KEEP_MS);
     int gone = 0;
     for (const auto &row : r) {
         std::string id = text(row[0]);
         Result d = co_await db_->execSqlCoro("DELETE FROM files WHERE id = ? AND NOT EXISTS (SELECT 1 FROM message_files WHERE file = ?)"
-                                             " AND NOT EXISTS (SELECT 1 FROM page_files WHERE file = ?)",
-                                             id, id, id);
+                                             " AND NOT EXISTS (SELECT 1 FROM message_files WHERE thumb = ?) AND NOT EXISTS (SELECT 1 FROM page_files WHERE file = ?)",
+                                             id, id, id, id);
         if (d.affectedRows() == 1) {
             unlink(file_path(id, false).c_str());
             unlink(file_path(id, true).c_str());

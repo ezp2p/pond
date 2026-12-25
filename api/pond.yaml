@@ -1029,7 +1029,7 @@ components:
                 description: |
                   Optional parts this Pond has. `files`: members may send files (docs/design.md, "Files"). `roles`: operators
                   and administrators (docs/design.md, "Roles"). `receipts`: every answer to a member is signed
-                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `replies`, `reactions`, `mentions`: replying to a message, reacting to one, and mentioning members, roles and everyone (protocol 15). `typing`: who is writing (protocol 16). `addresses`: `pond` may say where it is reached. `unlock`: `/pond/v1/unlock` ("A locked Pond"). `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
+                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `replies`, `reactions`, `mentions`: replying to a message, reacting to one, and mentioning members, roles and everyone (protocol 15). `typing`: who is writing (protocol 16). `thumbnails`: a picture may come with a thumbnail (protocol 17, "Thumbnails"). `addresses`: `pond` may say where it is reached. `unlock`: `/pond/v1/unlock` ("A locked Pond"). `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
               pond: { $ref: "#/components/schemas/Pond" }
               me: { $ref: "#/components/schemas/Member" }
               offer:
@@ -1346,12 +1346,16 @@ components:
         h: { type: integer }
         duration_ms: { type: integer, description: For a video or sound }
         preview: { type: string, description: "Base64 of a tiny picture (at most 1400 characters)" }
+        thumb:
+          type: string
+          description: "Protocol 17, pictures only: the id of a smaller copy, a JPEG of at most 256 KiB, uploaded as a file of its own. A member fetches it in place of the picture until they want the whole of it. It is read and kept as the picture is."
     File:
       allOf:
         - { $ref: "#/components/schemas/FileRef" }
         - type: object
           properties:
             size: { type: integer, description: The size of the file as the Pond has it }
+            thumb_size: { type: integer, description: "With `thumb`: the thumbnail's size" }
     Event:
       type: object
       required: [id, kind, data]
