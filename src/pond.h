@@ -42,7 +42,7 @@ constexpr int64_t EVENTS_KEEP_MS = 7LL * 24 * 3600 * 1000;
 
 /* What /pond/v1/info says this Pond speaks (docs/design.md, "Versions"). PROTOCOL counts additions within /pond/v1; a change
  * an older Puddle would misread gets a new path instead. FEATURES names the optional parts this Pond has. */
-constexpr int PROTOCOL = 16; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
+constexpr int PROTOCOL = 17; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
                              * 4: channels' `kind`, and voice channels (docs/voice.md) where `features` says `voice`;
                              * 5: sealed requests and answers, receipts v2, and `seal_key` in `pond` (the protocol's spec/09);
                              * 6: pictures, the Pond's `icon` and members' profile pictures ("Pictures");
@@ -67,11 +67,12 @@ constexpr int PROTOCOL = 16; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              *    message's `reply`, `reactions` and `mentions`, .../react and .../unreact, the event
                              *    `message_reactions`, and the permissions add_reactions and mention_everyone;
                              * 16: who is typing: POST /pond/v1/channels/{channel}/typing and the event `typing`, where `features` says
-                             *    `typing` */
-constexpr std::array<const char *, 22> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+                             *    `typing`
+ * 17: a picture's thumbnail ("Thumbnails") */
+constexpr std::array<const char *, 23> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
                                                 "message_edits", "addresses", "key_chain", "unlock", "replies", "reactions", "mentions",
-                                                "typing"}; /* and "voice", when voice is on */
+                                                "typing", "thumbnails"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -212,6 +213,7 @@ Mentions find_mentions(const std::string &text);
 constexpr size_t FILE_NAME_MAX = 255;                  /* bytes */
 constexpr size_t FILE_MIME_MAX = 127;
 constexpr size_t FILE_PREVIEW_MAX = 1400;              /* characters of base64: a preview of at most 1 KiB */
+constexpr int64_t FILE_THUMB_MAX = 256 * 1024;          /* bytes: a picture's thumbnail (protocol 17) */
 constexpr int64_t FILE_UNSENT_KEEP_MS = 24LL * 3600 * 1000; /* an upload no message carries goes after this */
 
 /* Pictures (docs/design.md, "Pictures"): the icon and members' profile pictures, kept by their SHA-256 (pictures.cpp). */
@@ -248,8 +250,11 @@ struct Chain {
 /* A file as a message describes it: what the sender says of it. Its size is the Pond's own record. */
 struct FileRef {
     std::string id, name, mime, preview;
+    std::string thumb; /* a smaller copy of a picture, a file of its own; "" if none */
     int64_t w = 0, h = 0, duration_ms = 0; /* 0 if not said */
 };
+/* 64 hex characters: what a file's id looks like (files.cpp) */
+bool file_id_ok(const std::string &id);
 /* A file as a message or page carries it: its name cleaned, its type checked. false if it can't be. */
 bool clean_file(FileRef &f);
 
