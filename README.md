@@ -37,6 +37,12 @@ scripts/build.sh                           # builds and runs the tests (each tes
 The end-to-end test also needs a built Puddle to join the Pond with: it looks for `../puddle/build/puddled` (set
 `-DPUDDLED=` for another), and is skipped without one.
 
+## Upgrades
+
+Nobody recreates a Pond to update it. A change to the database is a new step in `migrate` (`src/db.cpp`), which `pondd`
+runs when it starts; a change to what members' Puddles send or read keeps the ones before it working. Each is listed on
+the wiki's [upgrades](https://www.ezp2p.org/wiki/puddle/design/upgrades/) page.
+
 ## Run
 
 ```sh
