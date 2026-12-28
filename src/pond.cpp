@@ -193,7 +193,7 @@ Task<std::string> Service::messages_json(DbPtr db, Result r)
             if (!r[i][6].isNull())
                 replied += (replied.empty() ? "" : ",") + std::to_string(num(r[i][6]));
         }
-        Result f = co_await db->execSqlCoro("SELECT message, file, name, mime, size, w, h, duration_ms, preview FROM message_files"
+        Result f = co_await db->execSqlCoro("SELECT message, file, name, mime, size, w, h, duration_ms, preview, thumb, thumb_size FROM message_files"
                                             " WHERE message IN (" + ids + ") AND removed_ms IS NULL ORDER BY message, position");
         for (const auto &row : f) {
             std::string &out = files[num(row[0])];
@@ -206,6 +206,8 @@ Task<std::string> Service::messages_json(DbPtr db, Result r)
                 out += ",\"duration_ms\":" + std::to_string(num(row[7]));
             if (!text(row[8]).empty())
                 out += ",\"preview\":" + jstr(text(row[8]));
+            if (!row[9].isNull())
+                out += ",\"thumb\":" + jstr(text(row[9])) + ",\"thumb_size\":" + std::to_string(num(row[10]));
             out += "}";
         }
         for (auto &[id, a] : files)
@@ -542,6 +544,11 @@ bool clean_file(FileRef &f)
             return false;
     if (!f.w || !f.h)
         f.w = f.h = 0;
+    /* only a picture has a thumbnail, and it is not the picture itself */
+    if (!f.thumb.empty() && (!file_id_ok(f.thumb) || f.mime.compare(0, 6, "image/") != 0))
+        return false;
+    if (f.thumb == f.id)
+        f.thumb.clear();
     return true;
 }
 
@@ -580,7 +587,7 @@ Task<Answer> Service::send(std::string member, int64_t channel, std::string in, 
                     co_return fail(409, "file_type");
         }
         tx = co_await db_->newTransactionCoro();
-        std::vector<int64_t> sizes;
+        std::vector<int64_t> sizes, thumb_sizes;
         for (auto &f : files) {
             Result w = co_await tx->execSqlCoro("SELECT size FROM files WHERE id = ? AND whole = 1 LOCK IN SHARE MODE", f.id);
             if (w.empty()) {
@@ -588,6 +595,19 @@ Task<Answer> Service::send(std::string member, int64_t channel, std::string in, 
                 co_return Answer{409, "{\"error\":\"no_file\",\"file\":" + jstr(f.id) + "}"}; /* not here whole: send it first */
             }
             sizes.push_back(num(w[0][0]));
+            thumb_sizes.push_back(0);
+            if (!f.thumb.empty()) { /* held by the same lock, so it goes no sooner than the picture */
+                Result t = co_await tx->execSqlCoro("SELECT size FROM files WHERE id = ? AND whole = 1 LOCK IN SHARE MODE", f.thumb);
+                if (t.empty()) {
+                    tx->rollback();
+                    co_return Answer{409, "{\"error\":\"no_file\",\"file\":" + jstr(f.thumb) + "}"};
+                }
+                if (num(t[0][0]) > FILE_THUMB_MAX) {
+                    tx->rollback();
+                    co_return fail(400, "bad_file");
+                }
+                thumb_sizes.back() = num(t[0][0]);
+            }
         }
         /* a reply answers a message in the same channel that is still there (protocol 15) */
         std::optional<int64_t> answers;
@@ -609,10 +629,11 @@ Task<Answer> Service::send(std::string member, int64_t channel, std::string in, 
             const FileRef &f = files[i];
             auto opt = [](int64_t v) { return v > 0 ? std::optional<int64_t>(v) : std::nullopt; };
             const std::optional<std::string> preview = nullable(f.preview);
-            co_await tx->execSqlCoro("INSERT INTO message_files (message, position, file, name, mime, size, w, h, duration_ms, preview)"
-                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            const std::optional<std::string> thumb = nullable(f.thumb);
+            co_await tx->execSqlCoro("INSERT INTO message_files (message, position, file, name, mime, size, w, h, duration_ms, preview, thumb, thumb_size)"
+                                     " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                      mid, (int64_t)i, f.id, f.name, f.mime, sizes[i], opt(f.w), opt(f.h), opt(f.duration_ms),
-                                     preview);
+                                     preview, thumb, opt(thumb_sizes[i]));
         }
         Result r = co_await tx->execSqlCoro(std::string("SELECT ") + MESSAGE_COLS + " FROM messages WHERE id = ?", mid);
         std::string list = co_await messages_json(tx, r);

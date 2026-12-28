@@ -403,6 +403,8 @@ static bool body_files(const Json::Value &json, std::vector<FileRef> &out, size_
             return false;
         if (o.isMember("preview") && !get_string(o, "preview", f.preview))
             return false;
+        if (o.isMember("thumb") && !get_string(o, "thumb", f.thumb))
+            return false;
         for (auto [key, to] : {std::pair<const char *, int64_t *>{"w", &f.w}, {"h", &f.h}, {"duration_ms", &f.duration_ms}})
             if (o.isMember(key)) {
                 if (!o[key].isInt64())

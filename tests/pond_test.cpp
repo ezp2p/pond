@@ -259,7 +259,7 @@ int main()
 
     a = pond.call(&ann, "GET", "/pond/v1/info");
     CHECK(a.status == 200 && has(a.body, "Ann B"));
-    CHECK(num_of(a.body, "protocol") == 16 && has(a.body, "\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
+    CHECK(num_of(a.body, "protocol") == 17 && has(a.body, "\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
     CHECK(receipt(a, P) == Receipt::OK);
     Reply b;
     /* no receipt for what anyone may be told: a failed check, a join that did not work */
@@ -460,6 +460,30 @@ int main()
         CHECK(has(pond.call(&ann, "POST", send, pdf).body, "file_type"));
         CHECK(pond.ctl("files types deny nonsense") != 0);
         CHECK(pond.ctl("files types any") == 0 && pond.call(&ann, "POST", send, exe).status == 200);
+
+        /* a picture's thumbnail: a small file of its own, read and let go with the picture (protocol 17) */
+        {
+            const std::string small = "a small copy of the picture";
+            unsigned char h[32];
+            sha256(small.data(), small.size(), h);
+            const std::string hs((const char *)h, 32), tid = sha256_hex(hs), T = "/pond/v1/files/" + tid;
+            const std::string pic = "{\"files\":[{\"id\":\"" + fid + "\",\"name\":\"p.png\",\"mime\":\"image/png\",\"thumb\":\"" + tid + "\"}]}";
+            a = pond.call(&ann, "POST", send, pic);
+            CHECK(a.status == 409 && has(a.body, "no_file") && has(a.body, tid)); /* not here yet */
+            CHECK(pond.call(&ann, "POST", T, "{\"size\":" + std::to_string(small.size()) + ",\"chunks\":\"" +
+                                                 base64((const unsigned char *)hs.data(), hs.size()) + "\"}").status == 200);
+            CHECK(pond.call(&ann, "POST", T + "/chunks/0", small).status == 204);
+            CHECK(pond.call(&dan, "GET", T + "/chunks").status == 404); /* no message carries it yet */
+            CHECK(pond.call(&ann, "POST", send, "{\"files\":[{\"id\":\"" + fid + "\",\"name\":\"a\",\"mime\":\"x/y\",\"thumb\":\"" + tid + "\"}]}").status == 400); /* pictures only */
+            CHECK(pond.call(&ann, "POST", send, "{\"files\":[{\"id\":\"" + tid + "\",\"name\":\"p\",\"mime\":\"image/png\",\"thumb\":\"" + fid + "\"}]}").status == 400); /* too big for one */
+            CHECK(pond.call(&ann, "POST", send, pic).status == 200);
+            a = pond.call(&dan, "GET", "/pond/v1/channels/" + ch + "/messages?limit=1");
+            CHECK(has(a.body, "\"thumb\":\"" + tid + "\",\"thumb_size\":" + std::to_string(small.size())));
+            CHECK(pond.call(&dan, "GET", T + "/chunks/0").body == small);
+            const std::string K = std::to_string(parse(a.body)["messages"][0]["id"].asInt64());
+            CHECK(pond.ctl("message purge " + K + " --yes") == 0);
+            CHECK(pond.call(&ann, "GET", T + "/chunks").status == 404); /* gone with its message */
+        }
 
         /* a total: the oldest go, the messages stay, and the same file may be sent again */
         CHECK(pond.ctl("files total 1M") == 0);
@@ -1019,7 +1043,7 @@ int main()
         /* ---- editing and deleting messages, and the message log (protocol 14, docs/design.md, "Editing and deleting messages") ---- */
         {
             a = pond.call(&kim, "GET", "/pond/v1/info");
-            CHECK(has(a.body, "\"protocol\":16") && has(a.body, "\"message_edits\""));
+            CHECK(has(a.body, "\"protocol\":17") && has(a.body, "\"message_edits\""));
             const int64_t gen = channel_id(kim, "general");
             const std::string GC = "/pond/v1/channels/" + std::to_string(gen);
             /* a small file, sent whole, for a message to carry */

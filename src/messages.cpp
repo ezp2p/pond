@@ -376,7 +376,7 @@ Task<std::string> Service::logged_json(DbPtr db, Result r)
         int64_t removed = 0; /* 0: it still carries it */
     };
     std::map<int64_t, std::vector<File>> files;
-    Result f = co_await db->execSqlCoro("SELECT message, file, name, mime, size, w, h, duration_ms, preview, removed_ms FROM message_files"
+    Result f = co_await db->execSqlCoro("SELECT message, file, name, mime, size, w, h, duration_ms, preview, removed_ms, thumb, thumb_size FROM message_files"
                                         " WHERE message IN (" + ids + ") ORDER BY message, position");
     for (const auto &row : f) {
         File one{text(row[1]), "", num(row[9])};
@@ -388,6 +388,8 @@ Task<std::string> Service::logged_json(DbPtr db, Result r)
             one.json += ",\"duration_ms\":" + std::to_string(num(row[7]));
         if (!text(row[8]).empty())
             one.json += ",\"preview\":" + jstr(text(row[8]));
+        if (!row[10].isNull())
+            one.json += ",\"thumb\":" + jstr(text(row[10])) + ",\"thumb_size\":" + std::to_string(num(row[11]));
         if (one.removed)
             one.json += ",\"removed\":" + std::to_string(one.removed);
         one.json += "}";
@@ -471,7 +473,9 @@ Task<Answer> Service::purge_message(std::string by, int64_t message)
             co_return fail(404, "no_message");
         }
         const std::string gone = deleted_json(message, num(m[0][0]));
-        Result f = co_await tx->execSqlCoro("SELECT DISTINCT file FROM message_files WHERE message = ?", message);
+        Result f = co_await tx->execSqlCoro("SELECT file FROM message_files WHERE message = ?"
+                                             " UNION SELECT thumb FROM message_files WHERE message = ? AND thumb IS NOT NULL",
+                                             message, message);
         for (const auto &row : f)
             carried.push_back(text(row[0]));
         co_await tx->execSqlCoro("DELETE FROM message_versions WHERE message = ?", message);
@@ -491,8 +495,8 @@ Task<Answer> Service::purge_message(std::string by, int64_t message)
     for (const std::string &id : carried) {
         try {
             Result d = co_await db_->execSqlCoro("DELETE FROM files WHERE id = ? AND NOT EXISTS (SELECT 1 FROM message_files WHERE file = ?)"
-                                                 " AND NOT EXISTS (SELECT 1 FROM page_files WHERE file = ?)",
-                                                 id, id, id);
+                                                 " AND NOT EXISTS (SELECT 1 FROM message_files WHERE thumb = ?) AND NOT EXISTS (SELECT 1 FROM page_files WHERE file = ?)",
+                                                 id, id, id, id);
             if (d.affectedRows() == 1) {
                 unlink(file_path(id, false).c_str());
                 unlink(file_path(id, true).c_str());
