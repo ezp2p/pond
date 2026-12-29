@@ -29,8 +29,8 @@ shares one library with Puddle and Levee, libpuddle-proto (the protocol's bytes)
 clone with `--recurse-submodules`, or run `git submodule update --init`.
 
 ```sh
-brew install mariadb openssl hiredis jsoncpp yaml-cpp
-# or: apt install mariadb-server libmariadb-dev libssl-dev libhiredis-dev libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev
+brew install mariadb openssl hiredis jsoncpp yaml-cpp qrencode
+# or: apt install mariadb-server libmariadb-dev libssl-dev libhiredis-dev libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev libqrencode-dev
 scripts/build.sh                           # builds and runs the tests (each test starts a throwaway MariaDB and pondd)
 ```
 
