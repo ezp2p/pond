@@ -109,6 +109,7 @@ add_library(pond_lib STATIC
   src/seal.cpp
   src/ratelimit.cpp
   src/roles.cpp
+  src/joining.cpp
   src/channel_roles.cpp
     src/pages.cpp
     src/access.cpp

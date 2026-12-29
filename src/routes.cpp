@@ -28,7 +28,6 @@ constexpr size_t SEND_MAX = 64 * 1024;           /* ten files with previews, and
 constexpr size_t BEGIN_MAX = 256 * 1024;         /* the hashes of a file of FILE_HARD_MAX, in base64 */
 constexpr size_t VOICE_JOIN_MAX = 64 * 1024;     /* an offer: eighteen media sections, each with its candidates */
 constexpr size_t DM_SEND_MAX = DM_SEALED_MAX + 1024;
-constexpr int UNKNOWN = -1; /* the status of an answer that must look like a path that does not exist */
 
 static const Answer NOT_FOUND = {UNKNOWN, ""};
 
@@ -37,7 +36,7 @@ enum Kind {
     VOICE_JOIN, VOICE_STATE, VOICE_WATCH, VOICE_LEAVE, PICTURE_PUT, PICTURE_GET, MEMBER_CHAIN, DM_SEND, DM_SETTINGS, DM_PIECE_GET,
     DM_PIECE_PUT, PAGE_GET, ROLE_COLOR, APPLY, PAGE_PICK_ROLES, PAGE_EVENT_GOING, SHOP_BUY, ORDERS, VOICE_MODERATE,
     ADMIN_POND, ADMIN_ICON, ADMIN_CHANNEL_CREATE, ADMIN_CHANNEL_EDIT, ADMIN_CHANNEL_DELETE, ADMIN_REMOVE, ADMIN_BAN, ADMIN_BANS, ADMIN_UNBAN,
-    ADMIN_INVITES, ADMIN_INVITE_CREATE, ADMIN_INVITE_REVOKE, ADMIN_MUTE, ADMIN_ROLE_CREATE, ADMIN_ROLE_EDIT, ADMIN_ROLE_DELETE,
+    ADMIN_INVITES, ADMIN_INVITE_CREATE, ADMIN_PASSPHRASE, ADMIN_INVITE_REVOKE, ADMIN_MUTE, ADMIN_ROLE_CREATE, ADMIN_ROLE_EDIT, ADMIN_ROLE_DELETE,
     ADMIN_MEMBER_ROLES, ADMIN_CHANNEL_ROLES, ADMIN_CHANNEL_ORDER, ADMIN_ROLE_ORDER, ADMIN_BANNER, ADMIN_PAGE_CREATE,
     ADMIN_PAGE_EDIT, ADMIN_PAGE_DELETE, ADMIN_PAGE_ORDER, ADMIN_ROLE_COLORS, ADMIN_EVERYONE, ADMIN_CHANNEL_OVERRIDES,
     ADMIN_EVENT_CREATE, ADMIN_EVENT_EDIT, ADMIN_EVENT_DELETE, ADMIN_ITEM_CREATE, ADMIN_ITEM_EDIT, ADMIN_ITEM_DELETE, ADMIN_ORDERS,
@@ -98,6 +97,7 @@ static int64_t permission_for(int k)
         return MANAGE_ROLES;
     case ADMIN_INVITES:
     case ADMIN_INVITE_CREATE:
+    case ADMIN_PASSPHRASE:
     case ADMIN_INVITE_REVOKE:
         return MANAGE_INVITES;
     case ADMIN_REMOVE:
@@ -157,6 +157,7 @@ static Kind admin_route(bool get, bool post, std::string_view p, int64_t &channe
     if (get && p == "bans") return ADMIN_BANS;
     if (get && p == "invites") return ADMIN_INVITES;
     if (post && p == "invites/create") return ADMIN_INVITE_CREATE;
+    if (post && p == "invites/passphrase") return ADMIN_PASSPHRASE;
     auto split = [&](std::string_view prefix, std::string_view &id, std::string_view &verb) {
         if (p.substr(0, prefix.size()) != prefix)
             return false;
@@ -370,7 +371,7 @@ static Kind route_of(const std::string &method, std::string_view p, int64_t &cha
 /* Routes whose body is a JSON object. FILE_PUT's is a chunk's bytes, and PICTURE_PUT's a picture's. */
 static bool takes_body(Kind k)
 {
-    return k == JOIN || k == KEYS || k == UNLOCK_KEY || k == SEND || k == MESSAGE_EDIT || k == MESSAGE_REACT || k == MESSAGE_UNREACT || k == PROFILE || k == DM_SEND || k == DM_SETTINGS || k == FILE_BEGIN || k == ROLE_ANSWER || k == ADMIN_POND || k == ADMIN_ICON || k == ADMIN_INVITE_CREATE || k == ADMIN_MUTE ||
+    return k == JOIN || k == KEYS || k == UNLOCK_KEY || k == SEND || k == MESSAGE_EDIT || k == MESSAGE_REACT || k == MESSAGE_UNREACT || k == PROFILE || k == DM_SEND || k == DM_SETTINGS || k == FILE_BEGIN || k == ROLE_ANSWER || k == ADMIN_POND || k == ADMIN_ICON || k == ADMIN_INVITE_CREATE || k == ADMIN_PASSPHRASE || k == ADMIN_MUTE ||
            k == ADMIN_ROLE_CREATE || k == ADMIN_ROLE_EDIT || k == ADMIN_MEMBER_ROLES || k == ADMIN_CHANNEL_ROLES || k == ADMIN_CHANNEL_ORDER || k == ADMIN_ROLE_ORDER || k == ADMIN_BANNER || k == ADMIN_PAGE_CREATE || k == ADMIN_PAGE_EDIT || k == ADMIN_PAGE_ORDER || k == ADMIN_ROLE_COLORS || k == ROLE_COLOR ||
            k == ADMIN_CHANNEL_CREATE || k == ADMIN_CHANNEL_EDIT || k == ADMIN_BAN || k == VOICE_JOIN || k == VOICE_STATE ||
            k == VOICE_WATCH || k == APPLY || k == PAGE_PICK_ROLES || k == PAGE_EVENT_GOING || k == SHOP_BUY || k == VOICE_MODERATE ||
@@ -505,6 +506,20 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
     const std::string &path = req->getOriginalPath();
     std::string target = req->query().empty() ? path : path + "?" + req->query();
     std::string sent(req->body()); /* as it came: sealed (spec/09), and what the signature covers */
+    /* joining with a passphrase (spec/15): unsigned, since the Pond shows nothing of itself until it is proven */
+    if (method == "POST" && (path == "/join/v1/start" || path == "/join/v1/finish")) {
+        const bool start = path == "/join/v1/start";
+        if (sent.size() > 4096)
+            co_return NOT_FOUND;
+        if (start) {
+            std::lock_guard<std::mutex> g(strangers_mu_);
+            if (!guesses_.take(now_ms())) /* each go is a guess */
+                co_return NOT_FOUND;
+        }
+        if (start)
+            co_return co_await svc_.join_start(sent);
+        co_return co_await svc_.join_finish(sent);
+    }
     int64_t channel = 0, chunk = -1;
     std::string file, member;
     Kind k = route_of(method, path, channel, file, chunk, member);
@@ -1177,6 +1192,13 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
             expires = json["expires"].asInt64();
         }
         co_return co_await svc_.admin_invite_create(sender, uses, expires);
+    }
+    case ADMIN_PASSPHRASE: {
+        /* {passphrase: "..."} sets it ("" takes it and the unused codes away); {generate: true} makes a code good once */
+        std::optional<std::string> phrase;
+        if (!opt_string("passphrase", phrase) || (!phrase && !(json["generate"].isBool() && json["generate"].asBool())))
+            co_return fail(400, "bad_request");
+        co_return co_await svc_.admin_passphrase(sender, phrase);
     }
     case ADMIN_INVITE_REVOKE:
         co_return co_await svc_.admin_invite_revoke(sender, member);

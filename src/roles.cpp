@@ -553,7 +553,8 @@ Task<Answer> Service::admin_invites()
         std::string out = "{\"invites\":[";
         for (size_t i = 0; i < r.size(); i++)
             out += (i ? "," : "") + invite_json(*this, r[i]);
-        co_return Answer{200, out + "]}"};
+        const std::string passphrase = co_await setting("join");
+        co_return Answer{200, out + "],\"passphrase\":" + (passphrase.empty() ? "false" : "true") + "}"};
     } catch (const DrogonDbException &e) {
         co_return server_error(e);
     }

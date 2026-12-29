@@ -57,6 +57,8 @@ static const char USAGE[] =
     "  invite create [--uses N] [--expires 7d|24h|90m|YYYY-MM-DD]\n"
     "  invite list\n"
     "  invite revoke <token>\n"
+    "  invite passphrase <words...> | --remove                join with the address and this passphrase\n"
+    "  invite code                                            a code that lets one person join, for a week\n"
     "  member list\n"
     "  member offer <member> operator|administrator [--yes]   offer a role; they accept it in their app\n"
     "  member role <member> member|administrator              take a role away (or lower it) at once\n"
@@ -567,6 +569,22 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
         }
         if (sub == "revoke" && args.size() == 1)
             return done(sync_wait(svc.invite_revoke(args[0])));
+        if (sub == "passphrase" && !args.empty()) {
+            std::string words;
+            if (!(args.size() == 1 && args[0] == "--remove"))
+                for (const std::string &w : args)
+                    words += (words.empty() ? "" : " ") + w;
+            return done(sync_wait(svc.passphrase_set(words)));
+        }
+        if (sub == "code" && args.empty()) {
+            auto code = std::make_shared<std::string>();
+            Outcome o = sync_wait(svc.passphrase_code(code));
+            if (!o.empty())
+                return die(o);
+            printf("%s\n", code->c_str());
+            fprintf(stderr, "good once, for a week, with the address %s\n", link_address(cfg).c_str());
+            return 0;
+        }
         return usage();
     }
     if (cmd == "files") {

@@ -42,7 +42,7 @@ constexpr int64_t EVENTS_KEEP_MS = 7LL * 24 * 3600 * 1000;
 
 /* What /pond/v1/info says this Pond speaks (docs/design.md, "Versions"). PROTOCOL counts additions within /pond/v1; a change
  * an older Puddle would misread gets a new path instead. FEATURES names the optional parts this Pond has. */
-constexpr int PROTOCOL = 17; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
+constexpr int PROTOCOL = 18; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
                              * 4: channels' `kind`, and voice channels (docs/voice.md) where `features` says `voice`;
                              * 5: sealed requests and answers, receipts v2, and `seal_key` in `pond` (the protocol's spec/09);
                              * 6: pictures, the Pond's `icon` and members' profile pictures ("Pictures");
@@ -68,11 +68,13 @@ constexpr int PROTOCOL = 17; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              *    `message_reactions`, and the permissions add_reactions and mention_everyone;
                              * 16: who is typing: POST /pond/v1/channels/{channel}/typing and the event `typing`, where `features` says
                              *    `typing`
- * 17: a picture's thumbnail ("Thumbnails") */
-constexpr std::array<const char *, 23> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+ * 17: a picture's thumbnail ("Thumbnails");
+                             * 18: joining with a passphrase: /join/v1/ (the protocol's spec/15) and
+                             *    POST /pond/v1/admin/invites/passphrase, and `passphrase` with the invites */
+constexpr std::array<const char *, 24> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
                                                 "message_edits", "addresses", "key_chain", "unlock", "replies", "reactions", "mentions",
-                                                "typing", "thumbnails"}; /* and "voice", when voice is on */
+                                                "typing", "thumbnails", "passphrase"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -232,6 +234,7 @@ std::string new_token();
 bool token_ok(const std::string &s);
 
 /* What a handler answers: an HTTP status, and a JSON body ("" for none). */
+constexpr int UNKNOWN = -1; /* the status of an answer that must look like a path that does not exist */
 struct Answer {
     int status = 200;
     std::string body;
@@ -375,6 +378,13 @@ public:
      * limit) and `expires_ms` (0: never); one revoked. */
     Task<Answer> admin_invites();
     Task<Answer> admin_invite_create(std::string by, int max_uses, int64_t expires_ms);
+    /* joining with a passphrase (joining.cpp): the two steps anyone may ask, and setting it. A status of UNKNOWN is "no such path".
+     * passphrase_set("") takes it, and the unused codes, away; no passphrase to admin_passphrase makes a code. */
+    Task<Answer> join_start(std::string body);
+    Task<Answer> join_finish(std::string body);
+    Task<Outcome> passphrase_set(std::string passphrase);
+    Task<Outcome> passphrase_code(std::shared_ptr<std::string> code);
+    Task<Answer> admin_passphrase(std::string by, std::optional<std::string> passphrase);
     Task<Answer> admin_invite_revoke(std::string by, std::string token);
     Task<Answer> admin_unban(std::string by, std::string member);
     /* Roles for channels (channel_roles.cpp; docs/design.md, "Roles for channels"): named by operators and administrators,
@@ -545,6 +555,16 @@ public:
     void stop();
 
 private:
+    struct Offer {
+        std::string name; /* the settings row */
+        unsigned char ca[32], cb[32], ke[16];
+    };
+    struct Attempt {
+        std::vector<Offer> offers;
+        int64_t expires = 0;
+    };
+    std::mutex attempts_mu_;
+    std::map<std::string, Attempt> attempts_;
     /* One request for events, waiting. Whoever sets `done` first (news, the time running out, or stopping) resumes it. */
     struct Waiter {
         int64_t after;

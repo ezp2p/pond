@@ -54,7 +54,8 @@ build/pondd
 ```
 
 Give out the `pond://…` link that `invite create` prints. Someone joins by pasting it into Puddle (the + at the bottom of the
-server rail).
+server rail). Or give them the Pond's address and something short to type there: `pondctl invite passphrase <words>` sets a
+passphrase (`--remove` takes it away), and `pondctl invite code` makes a code that lets one person in.
 
 `scripts/dev.sh` starts a throwaway MariaDB and a Pond with an invite, for trying things out.
 

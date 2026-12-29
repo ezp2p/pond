@@ -123,7 +123,7 @@ int main()
     CHECK(ben.post("/api/v1/ponds/join", "{\"link\":\"" + base + once + k + "\",\"profile\":\"main\"}", &out) == 409); /* used up */
     CHECK(ben.post("/api/v1/ponds/join", "{\"link\":\"" + base + open + k + "\",\"profile\":\"main\"}", &out) == 201);
     CHECK(has(ann.get("/api/v1/ponds"), "Lily Pad"));
-    CHECK(has(ann.get("/api/v1/ponds"), "\"protocol\":17,\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
+    CHECK(has(ann.get("/api/v1/ponds"), "\"protocol\":18,\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
 
     std::string ch = pond.channel("general");
     std::string P = "/api/v1/ponds/" + pid, msgs = P + "/channels/" + ch + "/messages";
@@ -669,6 +669,37 @@ int main()
         CHECK(pond.ctl("unlock") == 0 && pond.ctl("key unwrap") == 0);
         unsetenv("POND_UNLOCK_SECRET");
         CHECK(until([&] { return has(list(ann), "\"status\":\"connected\"") && has(list(ben), "\"status\":\"connected\""); }, 70000));
+    }
+
+    /* ---- joining with the address and a passphrase, or a code good once (the protocol's spec/15) ---- */
+    if (ann.post("/api/v1/invites/resolve", "{\"address\":\"127.0.0.1:1\",\"passphrase\":\"x\"}", &out) == 404) {
+        printf("e2e_test: passphrases skipped (this puddled has none)\n");
+    } else {
+        Node cat, dan;
+        CHECK(cat.make(db.dir, "cat", "Cat") && dan.make(db.dir, "dan", "Dan"));
+        std::string at = "127.0.0.1:" + std::to_string(pond.port), link;
+        auto join = [&](Node &who, const std::string &phrase) {
+            int st = who.post("/api/v1/invites/resolve", "{\"address\":\"" + at + "\",\"passphrase\":\"" + phrase + "\"}", &out);
+            if (st != 200)
+                return st;
+            link = str_of(out, "link");
+            return who.post("/api/v1/ponds/join", "{\"link\":\"" + link + "\",\"profile\":\"main\"}", &out);
+        };
+        CHECK(join(cat, "purple ducks") == 409 && has(out, "wrong_passphrase")); /* none yet */
+        CHECK(pond.ctl("invite passphrase purple ducks") == 0);
+        CHECK(join(cat, "purple geese") == 409 && has(out, "wrong_passphrase"));
+        CHECK(join(cat, "purple ducks") == 201 && has(link, "pond://") && has(out, "Lily Pad"));
+        /* an administrator, from the app: a code, then the passphrase taken away with the codes not used */
+        CHECK(ann.post(P + "/admin/invites/passphrase", "{\"generate\":true}", &out) == 200);
+        std::string code = str_of(out, "code");
+        CHECK(code.size() == 14);
+        CHECK(join(dan, code) == 201);
+        CHECK(dan.post(P + "/leave", "") == 204);
+        CHECK(join(dan, code) == 409); /* used */
+        CHECK(has(ann.get(P + "/admin/invites"), "\"passphrase\":true"));
+        CHECK(ann.post(P + "/admin/invites/passphrase", "{\"passphrase\":\"\"}", &out) == 204);
+        CHECK(join(dan, "purple ducks") == 409);
+        CHECK(cat.post(P + "/leave", "") == 204);
     }
 
     /* ---- removed by the admin ---- */
