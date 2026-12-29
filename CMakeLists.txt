@@ -122,6 +122,12 @@ add_library(pond_lib STATIC
   src/tls.cpp
   src/voice.cpp)
 target_include_directories(pond_lib PUBLIC src)
+if(POND_DATACHANNEL)
+  # the forwarder itself, shared with Lagoon
+  set(PUDDLE_SFU_DATACHANNEL ${POND_DATACHANNEL})
+  add_subdirectory(third_party/protocol/voice EXCLUDE_FROM_ALL)
+  target_link_libraries(pond_lib PUBLIC puddle_sfu)
+endif()
 target_link_libraries(pond_lib PUBLIC drogon yaml-cpp::yaml-cpp puddle_proto OpenSSL::Crypto ${POND_DATACHANNEL})
 if(POND_DATACHANNEL)
   target_compile_definitions(pond_lib PUBLIC POND_HAVE_VOICE=1)

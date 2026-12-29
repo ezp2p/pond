@@ -12,6 +12,7 @@
 
 #include "pond.h"
 
+
 #include <trantor/net/EventLoop.h>
 
 #include <map>
@@ -22,10 +23,7 @@
 
 namespace pond {
 
-constexpr int VOICE_TRACKS = 16;              /* cameras one member can watch at once: v1 .. v16 */
-constexpr int VOICE_SLOTS = 65535;            /* members in one channel, at most (a slot is 2 bytes) */
-constexpr size_t VOICE_FRAME_MAX = 1500;      /* an Opus frame */
-constexpr size_t VOICE_VIDEO_MAX = 512 * 1024; /* an H.264 access unit */
+constexpr int VOICE_TRACKS = 16; /* cameras one member can watch at once: v1 .. v16 */
 
 struct VoiceSettings {
     unsigned port = 0;           /* the UDP port every connection shares */
