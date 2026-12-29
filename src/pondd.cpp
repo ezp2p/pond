@@ -10,6 +10,7 @@
 #include "routes.h"
 #include "tls.h"
 #include "voice.h"
+#include "voiceserver.h"
 
 #include <drogon/drogon.h>
 
@@ -27,11 +28,14 @@ using namespace drogon;
 int main(int argc, char **argv)
 {
     std::string path = "pond.yaml";
+    bool voice_link = false;
     for (int i = 1; i < argc; i++) {
         if ((!strcmp(argv[i], "-c") || !strcmp(argv[i], "--config")) && i + 1 < argc) {
             path = argv[++i];
+        } else if (!strcmp(argv[i], "--voice-link")) {
+            voice_link = true;
         } else {
-            fprintf(stderr, "usage: pondd [-c pond.yaml]\n");
+            fprintf(stderr, "usage: pondd [-c pond.yaml] [--voice-link]\n");
             return 2;
         }
     }
@@ -43,7 +47,25 @@ int main(int argc, char **argv)
     std::string err;
     PondKey key;
     Unlock unlock; /* pond.key wrapped (key.h): its secret, or a passphrase typed at the terminal */
-    if (!load_config(path, cfg, err) || !unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err)) {
+    if (!load_config(path, cfg, err)) {
+        fprintf(stderr, "pondd: %s\n", err.c_str());
+        return 1;
+    }
+    if (voice_link) { /* what `pondctl voice add` on the Pond takes */
+        const std::string secret = cfg.voice_only ? voice_secret(cfg.data_dir) : "";
+        if (secret.empty() || cfg.addresses.empty()) {
+            fprintf(stderr, "pondd: --voice-link is for a voice server: set voice_only, address and data_dir\n");
+            return 1;
+        }
+        std::string address = cfg.addresses.front();
+        if (address.find(':') == std::string::npos || (address.front() == '[' && address.back() == ']'))
+            address += ":" + std::to_string(cfg.chat_port);
+        printf("voice://%s?secret=%s\n", address.c_str(), secret.c_str());
+        return 0;
+    }
+    if (cfg.voice_only)
+        return run_voice_server(cfg);
+    if (!unlock_from_env(cfg.unlock_secret_file, key_wrapped(cfg.data_dir) && isatty(0), unlock, err)) {
         fprintf(stderr, "pondd: %s\n", err.c_str());
         return 1;
     }
@@ -79,14 +101,16 @@ int main(int argc, char **argv)
         svc->link_address = link_address(cfg); /* what the invites made from the app say */
         svc->shop_settings.stripe_api = cfg.stripe_api;
         /* voice channels (docs/voice.md): one UDP port, ports.voice */
-        if (cfg.voice.on && Voice::built()) {
+        if (cfg.voice.on) {
             VoiceSettings vs;
             vs.port = cfg.voice_port;
             /* one address is bound alone; with several, every interface */
             vs.bind = cfg.listen.size() > 1 || cfg.listen[0] == "0.0.0.0" || cfg.listen[0] == "::" ? "" : cfg.listen[0];
             vs.max_in_channel = cfg.voice.max_in_channel;
+            vs.location = cfg.voice.location;
             voice = std::make_unique<Voice>(*svc, vs, app().getLoop());
-            svc->voice_on = true;
+            svc->voice_on = Voice::built(); /* or once it is seen to have voice servers */
+            svc->voice_servers_now = [v = voice.get()] { return v->servers_json(); };
             svc->voice_now = [v = voice.get()](const std::set<int64_t> &hidden) { return v->now_json(hidden); };
         }
         made = std::make_unique<Routes>(*svc, voice.get());
@@ -111,7 +135,8 @@ int main(int argc, char **argv)
         });
         if (voice) {
             voice->start();
-            LOG_INFO << "voice port: " << cfg.voice_port << " (UDP, voice and video)";
+            if (Voice::built())
+                LOG_INFO << "voice port: " << cfg.voice_port << " (UDP, voice and video)";
         }
         routes = made.get();
         LOG_INFO << "Pond " << svc->key().id << " is open";

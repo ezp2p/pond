@@ -40,6 +40,10 @@ constexpr int HISTORY_DEFAULT = 50, HISTORY_MAX = 100;
 constexpr int EVENTS_MAX = 200;
 constexpr int64_t EVENTS_KEEP_MS = 7LL * 24 * 3600 * 1000;
 
+struct VoiceServer {
+    std::string id, address, secret, location;
+};
+
 /* What /pond/v1/info says this Pond speaks (docs/design.md, "Versions"). PROTOCOL counts additions within /pond/v1; a change
  * an older Puddle would misread gets a new path instead. FEATURES names the optional parts this Pond has. */
 constexpr int PROTOCOL = 18; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
@@ -364,8 +368,10 @@ public:
     /* What an operator or administrator, or a member whose roles allow it, does from the app; `by` is checked to have the
      * permission first (the routes), and rank and the order of roles here. */
     Task<Answer> admin_pond(std::string by, std::optional<std::string> name, std::optional<std::string> description);
-    Task<Answer> admin_channel_create(std::string by, std::string name, std::string topic, std::string kind = "text");
-    Task<Answer> admin_channel_edit(std::string by, int64_t channel, std::optional<std::string> name, std::optional<std::string> topic);
+    Task<Answer> admin_channel_create(std::string by, std::string name, std::string topic, std::string kind = "text",
+                                      std::string voice_server = "");
+    Task<Answer> admin_channel_edit(std::string by, int64_t channel, std::optional<std::string> name, std::optional<std::string> topic,
+                                    std::optional<std::string> voice_server = std::nullopt);
     Task<Answer> admin_channel_delete(std::string by, int64_t channel);
     Task<Answer> admin_remove(std::string by, std::string member, bool ban, std::string reason);
     Task<Answer> admin_bans();
@@ -487,7 +493,9 @@ public:
 
     Task<Outcome> set_name(std::string name, std::optional<std::string> description);
     /* `kind`: "text" or "voice" (only while voice is on) */
-    Task<Outcome> channel_create(std::string name, std::string topic, std::string kind = "text");
+    /* `voice_server`: a voice channel's choice of server: "" any, "AU", "AU-WA", "pond" (the Pond itself) or a voice server's id */
+    Task<Outcome> channel_create(std::string name, std::string topic, std::string kind = "text", std::string voice_server = "");
+    Task<Outcome> channel_voice(std::string name, std::string voice_server);
     Task<Outcome> channel_rename(std::string name, std::string to);
     Task<Outcome> channel_topic(std::string name, std::string topic);
     Task<Outcome> channel_delete(std::string name);
@@ -532,7 +540,18 @@ public:
 
     /* ---- voice channels (voice.h) ---- */
 
-    /* Voice channels may be made (pondd: built with voice, and `voice` not false). */
+    /* The voice servers added to this Pond (voiceserver.h), not counting itself */
+    Task<std::vector<VoiceServer>> voice_servers();
+    /* by the link a voice server prints; "" and its id in `id`, or why not */
+    Task<Outcome> voice_server_add(std::string link, std::string *id);
+    Task<Outcome> voice_server_remove(std::string id);
+    /* where it says it is */
+    Task<> voice_server_location(std::string id, std::string location);
+    /* what a voice channel may use */
+    Task<std::string> voice_choice(int64_t channel);
+    /* The voice servers there are, as a JSON array for /info; set by pondd with voice_now */
+    std::function<std::string()> voice_servers_now;
+    /* Voice channels may be made (`voice` not false, and the Pond can carry voice or has a voice server). */
     bool voice_on = false;
     /* Who is in which voice channel now, as a JSON array for /info, leaving out the channels given; set by pondd while voice is on. */
     std::function<std::string(const std::set<int64_t> &)> voice_now;

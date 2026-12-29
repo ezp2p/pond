@@ -656,7 +656,7 @@ paths:
                 properties:
                   session: { type: string, pattern: "^[a-z2-7]{26}$", description: "Names this connection in the routes below" }
                   sdp: { type: string, description: The answer }
-                  udp: { type: integer, description: The Pond's UDP port for voice }
+                  udp: { type: integer, description: "The UDP port for voice, of the Pond or of the voice server carrying the channel (whose address is then a candidate in the SDP)" }
                   slot: { type: integer, description: "This member's number in the channel: the frames others get carry it" }
         "400": { description: "`bad_request`, `bad_sdp`: an offer that can't be used" }
         "404": { description: "`no_channel`: not a voice channel" }
@@ -814,13 +814,13 @@ paths:
     post:
       summary: Make a channel
       description: "`kind` (protocol 4): `text` unless said; `voice` only with `voice` in `features`."
-      requestBody: { content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, pattern: "^[a-z0-9-]{1,32}$" }, topic: { type: string }, kind: { enum: [text, voice] } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, required: [name], properties: { name: { type: string, pattern: "^[a-z0-9-]{1,32}$" }, topic: { type: string }, kind: { enum: [text, voice] }, voice_server: { type: string, description: 'With `voice_servers` in `features`: which voice servers a voice channel may use: "" any, a country ("AU"), a state ("AU-WA"), "pond" (the Pond itself) or a voice server''s id' } } } } } }
       responses: { "204": { description: Made }, "400": { $ref: "#/components/responses/AdminRefused" } }
   /pond/v1/admin/channels/{channel}/edit:
     post:
       summary: Rename a channel, or change its topic
       parameters: [{ $ref: "#/components/parameters/Channel" }]
-      requestBody: { content: { application/json: { schema: { type: object, properties: { name: { type: string }, topic: { type: string } } } } } }
+      requestBody: { content: { application/json: { schema: { type: object, properties: { name: { type: string }, topic: { type: string }, voice_server: { type: string, description: "A voice channel's choice of voice server, as when making it" } } } } } }
       responses: { "204": { description: Done }, "400": { $ref: "#/components/responses/AdminRefused" }, "404": { description: "`no_channel`" } }
   /pond/v1/admin/channels/{channel}/delete:
     post:
@@ -1059,7 +1059,7 @@ components:
                 description: |
                   Optional parts this Pond has. `files`: members may send files (docs/design.md, "Files"). `roles`: operators
                   and administrators (docs/design.md, "Roles"). `receipts`: every answer to a member is signed
-                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `replies`, `reactions`, `mentions`: replying to a message, reacting to one, and mentioning members, roles and everyone (protocol 15). `typing`: who is writing (protocol 16). `thumbnails`: a picture may come with a thumbnail (protocol 17, "Thumbnails"). `addresses`: `pond` may say where it is reached. `unlock`: `/pond/v1/unlock` ("A locked Pond"). `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
+                  (docs/design.md, "Receipts and sealing"). `sealed`: every request and answer is sealed (the same). `pictures`: the icon and members' profile pictures (protocol 6, docs/design.md, "Pictures"). `voice`: voice channels (docs/voice.md). `voice_servers`: voice may be carried by other servers than the Pond; `voice_servers` in /info lists them ({id, address, location}; "pond" is the Pond itself), and a voice channel has `voice_server`, its choice. Joining answers `409 no_voice_server` when none it allows is there. `channel_roles`: roles for channels, and their order from the app (protocol 9, docs/design.md, "Roles for channels"). `role_permissions`: what roles let members do, their colour and order (protocol 10, "Permissions"). `pages`: pages above the channels, and the banner (protocol 11, "Pages"). `role_colors`: names in a role's colour, as each member chooses or the Pond enforces (protocol 12, "Role colours"). `overrides`: what everyone may do, and each channel's permissions (protocol 13, "Permissions"). `page_kinds`: roles, events, form and shop pages and pages for some roles ("Pages"). `applications`: the entry form ("Entry form"). `shop`: the shop ("Shop"). `voice_moderation`: muting and disconnecting in voice ("Voice moderation"). `message_edits`: editing and deleting messages, and the message log (protocol 14, "Editing and deleting messages"). `replies`, `reactions`, `mentions`: replying to a message, reacting to one, and mentioning members, roles and everyone (protocol 15). `typing`: who is writing (protocol 16). `thumbnails`: a picture may come with a thumbnail (protocol 17, "Thumbnails"). `addresses`: `pond` may say where it is reached. `unlock`: `/pond/v1/unlock` ("A locked Pond"). `key_chain`: the Pond's key can be replaced, and `pond` may say `keys`. A member's request sealed to an older key is answered `421 {error: key_changed, keys}`, not sealed. Missing means none.
               pond: { $ref: "#/components/schemas/Pond" }
               me: { $ref: "#/components/schemas/Member" }
               offer:

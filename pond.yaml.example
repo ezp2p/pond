@@ -24,6 +24,16 @@ data_dir: /var/lib/pond
 # Threads answering requests; 0 is one per CPU.
 threads: 0
 
+# Voice channels. `voice: false` turns them off.
+# voice:
+#   max_in_channel: 0     # 0 is no limit
+#   location: AU-WA       # where this is (ISO 3166-2: a country, or a state), for channels that ask for one
+
+# A voice server: a pondd that carries voice for a Pond on another machine, and nothing else. It needs no database. Set
+# voice_only, `address`, `data_dir` and the ports, run `pondd -c pond.yaml --voice-link`, and give the link to the Pond:
+# `pondctl voice add <link>`.
+# voice_only: true
+
 database:
   host: 127.0.0.1     # "localhost" is the client library's default Unix socket
   port: 3306

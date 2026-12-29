@@ -2,6 +2,7 @@
 
 #include "encoding.h"
 #include "json.h"
+#include "voiceserver.h"
 #include "text.h"
 
 #include <drogon/HttpAppFramework.h>
@@ -91,7 +92,7 @@ static const char MEMBER_COLS[] = "id, profile, joined_ms, role, muted_until, dm
 /* the overrides as "role:allow:deny,..." (docs/design.md, "Permissions") */
 static const char CHANNEL_COLS[] = "id, name, topic, position, kind,"
                                    " (SELECT GROUP_CONCAT(CONCAT(o.role, ':', o.allow, ':', o.deny) ORDER BY o.role) FROM channel_overrides o"
-                                   " WHERE o.channel = channels.id)";
+                                   " WHERE o.channel = channels.id), voice_server";
 
 /* "muted": null, or {"until": ms, or null until they are unmuted} (docs/design.md, "Muting") */
 static std::string muted_json(const drogon::orm::Field &f)
@@ -155,6 +156,7 @@ static std::string channel_json(const drogon::orm::Row &row) /* CHANNEL_COLS */
     }
     return "{\"id\":" + std::to_string(num(row[0])) + ",\"name\":" + jstr(text(row[1])) + ",\"topic\":" + jstr(text(row[2])) +
            ",\"position\":" + std::to_string(num(row[3])) + ",\"kind\":" + jstr(text(row[4])) +
+           (text(row[4]) == "voice" ? ",\"voice_server\":" + jstr(text(row[6])) : std::string()) +
            ",\"roles\":" + (restricted ? "[" + roles + "]" : std::string("null")) + ",\"overrides\":" + overrides_json(list) + "}";
 }
 
@@ -479,8 +481,9 @@ Task<Answer> Service::info(std::string member)
         std::string features = "[";
         for (const char *f : FEATURES)
             features += (features.size() > 1 ? "," : "") + jstr(f);
-        if (voice_now)
-            features += ",\"voice\"";
+        const bool voices = voice_now && voice_on;
+        if (voices)
+            features += ",\"voice\",\"voice_servers\"";
         const DmSettings dms = co_await dm_settings();
         if (dms.on)
             features += dms.files_max > 0 ? ",\"dms\",\"dm_files\"" : ",\"dms\"";
@@ -494,6 +497,7 @@ Task<Answer> Service::info(std::string member)
         const std::string voice = voice_now ? voice_now(hidden) : "[]";
         std::string body = "{\"protocol\":" + std::to_string(PROTOCOL) + ",\"features\":" + features + "],\"pond\":" + pond +
                            ",\"me\":" + me + ",\"offer\":" + offer + ",\"channels\":" + channels + ",\"roles\":" + roles + ",\"pages\":" + pages + ",\"voice\":" + voice +
+                           ",\"voice_servers\":" + (voices && voice_servers_now ? voice_servers_now() : "[]") +
                            ",\"cursor\":" + std::to_string(num(c[0][0])) + "}";
         co_return Answer{200, std::move(body)};
     } catch (const DrogonDbException &e) {
@@ -1118,7 +1122,15 @@ Task<Outcome> Service::announce_addresses(std::vector<std::string> list)
     }
 }
 
-Task<Outcome> Service::channel_create(std::string name, std::string topic, std::string kind)
+static Task<bool> choice_ok(DbPtr db, std::string choice)
+{
+    if (choice.empty() || choice == "pond" || (choice.size() <= 6 && voicewire::location_ok(choice)))
+        co_return true;
+    Result r = co_await db->execSqlCoro("SELECT 1 FROM voice_servers WHERE id = ?", choice);
+    co_return !r.empty();
+}
+
+Task<Outcome> Service::channel_create(std::string name, std::string topic, std::string kind, std::string voice_server)
 {
     std::string t;
     if (!channel_name_ok(name))
@@ -1126,15 +1138,20 @@ Task<Outcome> Service::channel_create(std::string name, std::string topic, std::
     if (kind != "text" && kind != "voice")
         co_return "a channel is text or voice";
     if (kind == "voice" && !voice_on)
-        co_return "voice is turned off on this Pond";
+        co_return "voice is turned off on this Pond, or it has no voice server";
+    if (kind != "voice" && !voice_server.empty())
+        co_return "only a voice channel has a voice server";
     if (!clean_text(topic, TOPIC_MAX, false, t))
         co_return "a topic is at most " + std::to_string(TOPIC_MAX) + " characters";
     TxPtr tx;
     try {
+        const bool known = co_await choice_ok(db_, voice_server);
+        if (!known)
+            co_return "there is no voice server like that";
         tx = co_await db_->newTransactionCoro();
-        Result r = co_await tx->execSqlCoro("INSERT INTO channels (name, topic, position, created_ms, kind)"
-                                            " SELECT ?, ?, COALESCE(MAX(position), -1) + 1, ?, ? FROM channels WHERE deleted = 0",
-                                            name, t, now_ms(), kind);
+        Result r = co_await tx->execSqlCoro("INSERT INTO channels (name, topic, position, created_ms, kind, voice_server)"
+                                            " SELECT ?, ?, COALESCE(MAX(position), -1) + 1, ?, ?, ? FROM channels WHERE deleted = 0",
+                                            name, t, now_ms(), kind, voice_server);
         Result c = co_await tx->execSqlCoro(std::string("SELECT ") + CHANNEL_COLS + " FROM channels WHERE id = ?", (int64_t)r.insertId());
         int64_t ev = co_await add_event(tx, "channel", channel_json(c.at(0)), "", num(c.at(0)[0]));
         if (!co_await Committed(std::move(tx)))
@@ -1193,6 +1210,80 @@ Task<Outcome> Service::channel_topic(std::string name, std::string topic)
     if (!clean_text(topic, TOPIC_MAX, false, t))
         co_return "a topic is at most " + std::to_string(TOPIC_MAX) + " characters";
     co_return co_await channel_set(name, "topic", t);
+}
+
+Task<Outcome> Service::channel_voice(std::string name, std::string voice_server)
+{
+    try {
+        Result r = co_await db_->execSqlCoro("SELECT kind FROM channels WHERE name = ? AND deleted = 0", name);
+        if (r.empty())
+            co_return "no channel called " + name;
+        if (text(r[0][0]) != "voice")
+            co_return "only a voice channel has a voice server";
+        const bool known = co_await choice_ok(db_, voice_server);
+        if (!known)
+            co_return "there is no voice server like that";
+    } catch (const DrogonDbException &e) {
+        co_return refused(e);
+    }
+    co_return co_await channel_set(name, "voice_server", voice_server);
+}
+
+Task<std::vector<VoiceServer>> Service::voice_servers()
+{
+    Result r = co_await db_->execSqlCoro("SELECT id, address, secret, location FROM voice_servers ORDER BY added_ms, id");
+    std::vector<VoiceServer> out;
+    for (size_t i = 0; i < r.size(); i++)
+        out.push_back(VoiceServer{text(r[i][0]), text(r[i][1]), text(r[i][2]), text(r[i][3])});
+    co_return out;
+}
+
+Task<Outcome> Service::voice_server_add(std::string link, std::string *id)
+{
+    std::string address, secret;
+    if (!voicewire::parse_link(link, address, secret))
+        co_return "that isn't a voice server's link (voice://...)";
+    try {
+        Result had = co_await db_->execSqlCoro("SELECT id FROM voice_servers WHERE secret = ?", secret);
+        if (!had.empty()) { /* the same one, at a new address */
+            *id = text(had[0][0]);
+            co_await db_->execSqlCoro("UPDATE voice_servers SET address = ? WHERE id = ?", address, *id);
+            co_return "";
+        }
+        *id = new_token().substr(0, 12);
+        co_await db_->execSqlCoro("INSERT INTO voice_servers (id, address, secret, added_ms) VALUES (?, ?, ?, ?)", *id, address, secret,
+                                  now_ms());
+        co_return "";
+    } catch (const DrogonDbException &e) {
+        co_return refused(e);
+    }
+}
+
+Task<Outcome> Service::voice_server_remove(std::string id)
+{
+    try {
+        Result r = co_await db_->execSqlCoro("DELETE FROM voice_servers WHERE id = ?", id);
+        if (!r.affectedRows())
+            co_return "no voice server " + id;
+        co_return "";
+    } catch (const DrogonDbException &e) {
+        co_return refused(e);
+    }
+}
+
+Task<> Service::voice_server_location(std::string id, std::string location)
+{
+    try {
+        co_await db_->execSqlCoro("UPDATE voice_servers SET location = ? WHERE id = ?", location, id);
+    } catch (const DrogonDbException &e) {
+        LOG_ERROR << "database: " << e.base().what();
+    }
+}
+
+Task<std::string> Service::voice_choice(int64_t channel)
+{
+    Result r = co_await db_->execSqlCoro("SELECT voice_server FROM channels WHERE id = ?", channel);
+    co_return r.empty() ? "" : text(r[0][0]);
 }
 
 Task<Outcome> Service::channel_delete(std::string name)
