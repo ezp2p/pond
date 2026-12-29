@@ -120,7 +120,8 @@ add_library(pond_lib STATIC
   src/routes.cpp
   src/text.cpp
   src/tls.cpp
-  src/voice.cpp)
+  src/voice.cpp
+  src/voiceserver.cpp)
 target_include_directories(pond_lib PUBLIC src)
 if(POND_DATACHANNEL)
   # the forwarder itself, shared with Lagoon

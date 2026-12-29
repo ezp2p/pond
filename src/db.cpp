@@ -173,6 +173,14 @@ static const char *const STEPS[][16] = {
         "ALTER TABLE message_files ADD COLUMN thumb CHAR(64) NULL, ADD COLUMN thumb_size BIGINT NULL, ADD KEY (thumb)",
         nullptr,
     },
+    {
+        /* voice servers (docs/voice.md): the other pondds that carry voice for this Pond, and which of them a voice channel
+         * may use ('' any, a country, a state, or a server's id; "pond" is the Pond itself) */
+        "CREATE TABLE voice_servers (id CHAR(12) PRIMARY KEY, address VARCHAR(255) NOT NULL, secret CHAR(64) NOT NULL,"
+        " location VARCHAR(6) NOT NULL DEFAULT '', added_ms BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        "ALTER TABLE channels ADD COLUMN voice_server VARCHAR(16) NOT NULL DEFAULT ''",
+        nullptr,
+    },
 };
 
 /* A password in a connection string: quoted, with backslashes and quotes escaped. Drogon's parser takes a quoted value to run

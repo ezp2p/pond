@@ -49,7 +49,10 @@ static const char USAGE[] =
     "  info                                 the Pond's id, link address, certificate and counts\n"
     "  name <name> [--description <text>]\n"
     "  icon <picture file>|off             the Pond's icon: a PNG, JPEG, GIF or WebP of at most 1 MiB\n"
-    "  channel create <name> [--voice] [--topic <text>]   --voice: a voice channel (docs/voice.md)\n"
+    "  channel create <name> [--voice] [--topic <text>] [--server <choice>]   --voice: a voice channel (docs/voice.md)\n"
+    "  channel server <name> <choice>                which voice servers it may use: any, a country (AU), a state (AU-WA),\n"
+    "                                                pond (this Pond itself) or a voice server's id\n"
+    "  voice add <link> | list | remove <id>         voice servers: other pondds that carry this Pond's voice\n"
     "  channel list\n"
     "  channel rename <name> <new name>\n"
     "  channel topic <name> <text>\n"
@@ -450,7 +453,11 @@ int main(int argc, char **argv)
     /* invites carry the Pond's sealing key, `k` (spec/09, "First contact"): the join is sealed to it, so nothing in it can be
      * read on the way, whatever carries it */
     svc.link_address = link_address(cfg);
-    svc.voice_on = cfg.voice.on && Voice::built();
+    try {
+        svc.voice_on = cfg.voice.on && (Voice::built() || !sync_wait(svc.voice_servers()).empty());
+    } catch (const drogon::orm::DrogonDbException &e) {
+        return die(std::string("database: ") + e.base().what());
+    }
     try {
         return run(cfg, svc, db, key, cmd, sub, args);
     } catch (const drogon::orm::DrogonDbException &e) {
@@ -511,14 +518,16 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
     }
     if (cmd == "channel") {
         args.erase(args.begin());
-        std::string topic;
+        std::string topic, server;
         bool voice = std::erase(args, std::string("--voice")) > 0;
-        if (!options(args, {{"--topic", &topic}}))
+        if (!options(args, {{"--topic", &topic}, {"--server", &server}}))
             return usage();
         if (sub == "create" && args.size() == 1)
-            return done(sync_wait(svc.channel_create(args[0], topic, voice ? "voice" : "text")));
-        if (voice)
+            return done(sync_wait(svc.channel_create(args[0], topic, voice ? "voice" : "text", server == "any" ? "" : server)));
+        if (voice || !server.empty())
             return usage();
+        if (sub == "server" && args.size() == 2)
+            return done(sync_wait(svc.channel_voice(args[0], args[1] == "any" ? "" : args[1])));
         if (sub == "list" && args.empty()) {
             Result r = db->execSqlSync("SELECT name, id, topic, kind FROM channels WHERE deleted = 0 ORDER BY position, id");
             for (const auto &row : r)
@@ -531,6 +540,30 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
             return done(sync_wait(svc.channel_topic(args[0], args[1])));
         if (sub == "delete" && args.size() == 1)
             return done(sync_wait(svc.channel_delete(args[0])));
+        return usage();
+    }
+    if (cmd == "voice") {
+        args.erase(args.begin());
+        if (sub == "add" && args.size() == 1) {
+            std::string id;
+            Outcome o = sync_wait(svc.voice_server_add(args[0], &id));
+            if (o.empty()) {
+                sync_wait(svc.log_admin("pondctl", "voice_server_add", id, ""));
+                printf("voice server %s added: a running pondd uses it within a few seconds\n", id.c_str());
+            }
+            return done(o);
+        }
+        if (sub == "list" && args.empty()) {
+            for (const VoiceServer &v : sync_wait(svc.voice_servers()))
+                printf("%s  %-32s  %s\n", v.id.c_str(), v.address.c_str(), v.location.empty() ? "-" : v.location.c_str());
+            return 0;
+        }
+        if (sub == "remove" && args.size() == 1) {
+            Outcome o = sync_wait(svc.voice_server_remove(args[0]));
+            if (o.empty())
+                sync_wait(svc.log_admin("pondctl", "voice_server_remove", args[0], ""));
+            return done(o);
+        }
         return usage();
     }
     if (cmd == "invite") {

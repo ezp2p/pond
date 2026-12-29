@@ -17,6 +17,7 @@ int main()
 #include <rtc/rtc.hpp>
 
 #include <atomic>
+#include <fstream>
 #include <map>
 #include <mutex>
 
@@ -281,7 +282,7 @@ int main()
     /* ---- a channel's kind; protocol 4, with voice ---- */
     Reply a = pond.call(&ann.id, "GET", "/pond/v1/info");
     Json::Value info = parse(a.body);
-    CHECK(info["protocol"].asInt() == 17 && has(a.body, "\"receipts\",\"sealed\",\"pictures\",\"channel_roles\",\"role_permissions\",\"pages\",\"role_colors\",\"overrides\",\"page_kinds\",\"applications\",\"shop\",\"voice_moderation\",\"message_edits\",\"addresses\",\"key_chain\",\"unlock\",\"replies\",\"reactions\",\"mentions\",\"typing\",\"thumbnails\",\"voice\",\"dms\",\"dm_files\"]") && has(a.body, "\"voice\":[]"));
+    CHECK(info["protocol"].asInt() == 17 && has(a.body, "\"receipts\",\"sealed\",\"pictures\",\"channel_roles\",\"role_permissions\",\"pages\",\"role_colors\",\"overrides\",\"page_kinds\",\"applications\",\"shop\",\"voice_moderation\",\"message_edits\",\"addresses\",\"key_chain\",\"unlock\",\"replies\",\"reactions\",\"mentions\",\"typing\",\"thumbnails\",\"voice\",\"voice_servers\",\"dms\",\"dm_files\"]") && has(a.body, "\"voice\":[]"));
     int64_t talk = 0, general = 0;
     for (const auto &c : info["channels"])
         (c["name"].asString() == "talk" ? talk : general) = c["id"].asInt64();
@@ -455,6 +456,70 @@ int main()
     CHECK(event_with(pond, ann.id, cursor, "\"member\":\"" + ann.id.id + "\"}"));
     a = pond.call(&ann.id, "GET", "/pond/v1/info");
     CHECK(has(a.body, "\"voice\":[]"));
+
+    /* ---- a voice server: another pondd that carries voice and nothing else, added with its link ---- */
+    {
+        const std::string dir = db.dir + "/voice-server", conf = db.dir + "/voice-server.yaml";
+        const unsigned chat = free_port(), udp = free_port();
+        std::filesystem::create_directory(dir);
+        {
+            std::ofstream f(conf);
+            f << "voice_only: true\nlisten: 127.0.0.1\naddress: 127.0.0.1\nports:\n  chat: " << chat << "\n  voice: " << udp
+              << "\ndata_dir: " << dir << "\nvoice:\n  location: AU-WA\n";
+        }
+        std::string link;
+        CHECK(run(std::string(POND_BIN_DIR) + "/pondd -c " + conf + " --voice-link", &link) == 0);
+        link.erase(link.find_last_not_of("\r\n") + 1);
+        CHECK(link.rfind("voice://127.0.0.1:" + std::to_string(chat) + "?secret=", 0) == 0);
+        pid_t server = spawn({std::string(POND_BIN_DIR) + "/pondd", "-c", conf}, db.dir + "/voice-server.log");
+        CHECK(server > 0 && until([&] { return port_open(chat); }, 20000));
+        CHECK(https(chat, "GET", "/pond/v1/info", "", {}).status == 404); /* no Pond there, and no way in without the secret */
+        CHECK(https(chat, "POST", "/voice-server/v1", std::string(64, 'x'), {}).status == 404);
+        CHECK(pond.ctl("voice add voice://127.0.0.1:1", &out) != 0);
+        CHECK(pond.ctl("voice add '" + link + "'", &out) == 0);
+        CHECK(until([&] {
+            a = pond.call(&ann.id, "GET", "/pond/v1/info");
+            return has(a.body, "\"address\":\"127.0.0.1:" + std::to_string(chat) + "\",\"location\":\"AU-WA\"");
+        }, 20000));
+
+        CHECK(pond.ctl("channel create away --voice --server AU-WA", &out) == 0);
+        CHECK(pond.ctl("channel create nowhere --voice --server NZ", &out) == 0);
+        CHECK(pond.ctl("channel create bad --voice --server somewhere", &out) != 0);
+        const int64_t away = std::stoll(pond.channel("away"));
+        CHECK(ann.join(pond, std::stoll(pond.channel("nowhere"))).status == 409); /* no server there */
+        CHECK(ann.join(pond, away).status == 200);
+        CHECK(cat.join(pond, away).status == 200);
+        CHECK(ann.up() && cat.up());
+        CHECK(event_with(pond, ann.id, cursor, "\"channel\":" + std::to_string(away) + ",\"member\":\"" + cat.id.id));
+        ann.forget();
+        cat.forget();
+        CHECK(until([&] {
+            ann.say("far-ann");
+            return !cat.from(ann.slot).empty();
+        }));
+        CHECK(until([&] {
+            cat.say("far-cat");
+            return !ann.from(cat.slot).empty();
+        }));
+        /* what a member and a moderator do reaches it */
+        CHECK(pond.call(&cat.id, "POST", "/pond/v1/voice/" + cat.session + "/state", "{\"camera\":true}").status == 204);
+        CHECK(pond.call(&cat.id, "POST", "/pond/v1/voice/nosuchsessionnosuchsession/state", "{\"camera\":true}").status == 404);
+        CHECK(pond.call(&ann.id, "POST", "/pond/v1/voice/members/" + cat.id.id + "/mute", "{\"muted\":true}").status == 204);
+        CHECK(event_with(pond, ann.id, cursor, "\"server_muted\":true"));
+        CHECK(pond.call(&ann.id, "POST", "/pond/v1/voice/members/" + cat.id.id + "/disconnect", "{}").status == 204);
+        CHECK(event_with(pond, ann.id, cursor, "\"member\":\"" + cat.id.id + "\",\"by\":\"" + ann.id.id + "\""));
+        CHECK(pond.call(&ann.id, "POST", "/pond/v1/voice/" + ann.session + "/leave").status == 204);
+        CHECK(event_with(pond, ann.id, cursor, "\"kind\":\"voice_left\",\"data\":{\"channel\":" + std::to_string(away) +
+                                                   ",\"member\":\"" + ann.id.id));
+        /* any server will do, when the channel says so: the Pond's own again once the other is gone */
+        CHECK(pond.ctl("channel server away any", &out) == 0);
+        stop(server);
+        CHECK(until([&] { return ann.join(pond, away).status == 200; }, 20000));
+        CHECK(ann.up());
+        CHECK(pond.ctl("voice list", &out) == 0 && has(out, "AU-WA"));
+        const std::string id = out.substr(0, 12);
+        CHECK(pond.ctl("voice remove " + id, &out) == 0);
+    }
 
     /* ---- pondd stops at once, connections and all ---- */
     {

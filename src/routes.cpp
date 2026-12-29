@@ -1011,10 +1011,10 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
         co_return co_await svc_.admin_page_order(sender, std::move(pages));
     }
     case ADMIN_CHANNEL_CREATE: {
-        std::optional<std::string> name, topic, kind;
-        if (!opt_string("name", name) || !name || !opt_string("topic", topic) || !opt_string("kind", kind))
+        std::optional<std::string> name, topic, kind, server;
+        if (!opt_string("name", name) || !name || !opt_string("topic", topic) || !opt_string("kind", kind) || !opt_string("voice_server", server))
             co_return fail(400, "bad_request");
-        co_return co_await svc_.admin_channel_create(sender, *name, topic.value_or(""), kind.value_or("text"));
+        co_return co_await svc_.admin_channel_create(sender, *name, topic.value_or(""), kind.value_or("text"), server.value_or(""));
     }
     case VOICE_JOIN: {
         std::string sdp;
@@ -1035,7 +1035,8 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
                     co_return fail(400, "bad_request");
                 st[i] = json[keys[i]].asBool();
             }
-        co_return voice_->state(sender, file, st[0], st[1], st[2], st[3]);
+        Answer done = co_await voice_->state(sender, file, st[0], st[1], st[2], st[3]);
+        co_return done;
     }
     case VOICE_WATCH: {
         if (!json.isMember("tracks") || !json["tracks"].isObject())
@@ -1050,15 +1051,18 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
                 co_return fail(400, "bad_request");
             tracks[n] = v.isNull() ? "" : v.asString();
         }
-        co_return voice_->watch(sender, file, tracks);
+        Answer done = co_await voice_->watch(sender, file, tracks);
+        co_return done;
     }
-    case VOICE_LEAVE:
-        co_return voice_->leave(sender, file);
+    case VOICE_LEAVE: {
+        Answer done = co_await voice_->leave(sender, file);
+        co_return done;
+    }
     case ADMIN_CHANNEL_EDIT: {
-        std::optional<std::string> name, topic;
-        if (!opt_string("name", name) || !opt_string("topic", topic))
+        std::optional<std::string> name, topic, server;
+        if (!opt_string("name", name) || !opt_string("topic", topic) || !opt_string("voice_server", server))
             co_return fail(400, "bad_request");
-        co_return co_await svc_.admin_channel_edit(sender, channel, name, topic);
+        co_return co_await svc_.admin_channel_edit(sender, channel, name, topic, server);
     }
     case ADMIN_CHANNEL_DELETE:
         co_return co_await svc_.admin_channel_delete(sender, channel);
