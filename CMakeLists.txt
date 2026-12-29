@@ -140,8 +140,17 @@ add_executable(pondd src/pondd.cpp)
 target_link_libraries(pondd PRIVATE pond_lib)
 # names in the crash backtrace (src/crash.h), also in the stripped image: strip keeps the dynamic symbols
 target_link_options(pondd PRIVATE -rdynamic)
-add_executable(pondctl src/pondctl.cpp)
+add_executable(pondctl src/pondctl.cpp src/qr.cpp)
 target_link_libraries(pondctl PRIVATE pond_lib)
+
+# join and invite links are printed as QR codes too, where libqrencode is found
+find_library(QRENCODE_LIBRARY qrencode)
+find_path(QRENCODE_INCLUDE qrencode.h)
+if(QRENCODE_LIBRARY AND QRENCODE_INCLUDE)
+  target_compile_definitions(pondctl PRIVATE HAVE_QRENCODE)
+  target_include_directories(pondctl PRIVATE ${QRENCODE_INCLUDE})
+  target_link_libraries(pondctl PRIVATE ${QRENCODE_LIBRARY})
+endif()
 install(TARGETS pondd pondctl RUNTIME DESTINATION bin)
 
 # --- tests: each starts a throwaway MariaDB and a real pondd (tests/harness.h) ----------

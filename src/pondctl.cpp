@@ -1,6 +1,7 @@
 /* pondctl: the Pond admin's tool (docs/design.md, "pondctl"). It works on the database and data folder pondd uses, so it runs
  * beside it on the same machine; pondd notices its changes within half a second. */
 
+#include "qr.h"
 #include "config.h"
 #include "db.h"
 #include "encoding.h"
@@ -582,7 +583,9 @@ static int run(const Config &cfg, Service &svc, const DbPtr &db, const PondKey &
             Outcome o = sync_wait(svc.invite_create(n, until, token));
             if (!o.empty())
                 return die(o);
-            printf("%s\n", svc.invite_link(*token).c_str());
+            const std::string link = svc.invite_link(*token);
+            printf("%s\n", link.c_str());
+            if (isatty(1)) print_qr(stdout, link); /* a script reading the link gets only the link */
             fprintf(stderr, "%s, %s\n", n ? (std::to_string(n) + (n == 1 ? " use" : " uses")).c_str() : "unlimited uses",
                     until ? ("expires " + when(until)).c_str() : "never expires");
             return 0;
