@@ -335,9 +335,9 @@ Task<Answer> Service::admin_pond(std::string by, std::optional<std::string> name
     }
 }
 
-Task<Answer> Service::admin_channel_create(std::string by, std::string name, std::string topic, std::string kind)
+Task<Answer> Service::admin_channel_create(std::string by, std::string name, std::string topic, std::string kind, std::string voice_server)
 {
-    Outcome o = co_await channel_create(name, topic, kind);
+    Outcome o = co_await channel_create(name, topic, kind, voice_server);
     if (o.empty()) {
         std::string detail = topic;
         if (kind == "voice")
@@ -356,14 +356,20 @@ static Task<std::string> channel_name_of(DbPtr db, int64_t id)
     co_return text(r[0][0]);
 }
 
-Task<Answer> Service::admin_channel_edit(std::string by, int64_t channel, std::optional<std::string> name, std::optional<std::string> topic)
+Task<Answer> Service::admin_channel_edit(std::string by, int64_t channel, std::optional<std::string> name, std::optional<std::string> topic,
+                                         std::optional<std::string> voice_server)
 {
-    if (!name && !topic)
+    if (!name && !topic && !voice_server)
         co_return fail(400, "bad_request");
     try {
         std::string was = co_await channel_name_of(db_, channel);
         if (was.empty())
             co_return fail(404, "no_channel");
+        if (voice_server) {
+            Outcome o = co_await channel_voice(was, *voice_server);
+            if (!o.empty())
+                co_return outcome(o);
+        }
         if (topic) {
             Outcome o = co_await channel_topic(was, *topic);
             if (!o.empty())
@@ -381,6 +387,8 @@ Task<Answer> Service::admin_channel_edit(std::string by, int64_t channel, std::o
             detail += ", ";
         if (topic)
             detail += "topic";
+        if (voice_server)
+            detail += (detail.empty() ? "" : ", ") + ("voice server " + (voice_server->empty() ? std::string("any") : *voice_server));
         co_await log_admin(by, "channel_edit", was, detail);
         co_return Answer{204, ""};
     } catch (const DrogonDbException &e) {
@@ -553,7 +561,8 @@ Task<Answer> Service::admin_invites()
         std::string out = "{\"invites\":[";
         for (size_t i = 0; i < r.size(); i++)
             out += (i ? "," : "") + invite_json(*this, r[i]);
-        co_return Answer{200, out + "]}"};
+        const std::string passphrase = co_await setting("join");
+        co_return Answer{200, out + "],\"passphrase\":" + (passphrase.empty() ? "false" : "true") + "}"};
     } catch (const DrogonDbException &e) {
         co_return server_error(e);
     }

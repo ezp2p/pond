@@ -54,9 +54,25 @@ build/pondd
 ```
 
 Give out the `pond://…` link that `invite create` prints. Someone joins by pasting it into Puddle (the + at the bottom of the
-server rail).
+server rail). Or give them the Pond's address and something short to type there: `pondctl invite passphrase <words>` sets a
+passphrase (`--remove` takes it away), and `pondctl invite code` makes a code that lets one person in.
 
 `scripts/dev.sh` starts a throwaway MariaDB and a Pond with an invite, for trying things out.
+
+## Voice servers
+
+A Pond carries its own voice. It can also use other machines for it: a `pondd` with `voice_only: true` in its `pond.yaml`
+is a voice server, with no Pond and no database of its own.
+
+```sh
+pondd -c voice.yaml                        # voice_only, address, data_dir, ports, voice.location
+pondd -c voice.yaml --voice-link           # voice://host:port?secret=…  (the secret is the voice server: keep it private)
+pondctl voice add 'voice://…'              # on the Pond; `voice list`, `voice remove <id>`
+pondctl channel server lounge AU           # any (the default), a country, a state (AU-WA), pond, or a voice server's id
+```
+
+Members still ask the Pond to join; only their sound and pictures go to the voice server, so its UDP voice port must be
+reachable by them, and its TCP port by the Pond. A channel is carried by one server at a time.
 
 ## Docs, decisions and what's next
 

@@ -21,6 +21,7 @@ struct DbConfig {
 struct VoiceConfig {
     bool on = true;
     unsigned max_in_channel = 0; /* people in one voice channel; 0 = no limit (but the slots: 65535) */
+    std::string location;        /* where this voice server is: "", "AU" or "AU-WA" (ISO 3166-2) */
 };
 
 struct Config {
@@ -38,6 +39,8 @@ struct Config {
     int events_wait_ms = 25000; /* how long a request for events is held open */
     DbConfig db;
     VoiceConfig voice;
+    /* `voice_only`: no Pond here, only a voice server for one (voiceserver.h); no database */
+    bool voice_only = false;
     /* shop: {stripe_api}: where the shop asks Stripe (docs/design.md, "Shop"); only tests change it */
     std::string stripe_api = "https://api.stripe.com";
     std::vector<std::string> notes; /* settings under an older name, still read: pondd logs these so they get renamed */

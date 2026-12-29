@@ -1,4 +1,5 @@
 #include "config.h"
+#include "voiceserver.h"
 
 #include <yaml-cpp/yaml.h>
 
@@ -123,6 +124,9 @@ static bool voice(const YAML::Node &n, VoiceConfig &v, unsigned &old_port, std::
         const YAML::Node &x = it.second;
         bool ok = k == "port"             ? number(x, "voice.port", 1, 65535, old_port, err)
                   : k == "max_in_channel" ? number(x, "voice.max_in_channel", 0, 65535, v.max_in_channel, err)
+                  : k == "location"       ? scalar(x, "voice.location", v.location, err) &&
+                                                (voicewire::location_ok(v.location) ||
+                                                 (err = "voice.location is a country (AU) or a state (AU-WA), ISO 3166-2" + where(x), false))
                                           : (err = "unknown setting voice." + k, false);
         if (!ok)
             return false;
@@ -202,6 +206,9 @@ bool load_config(const std::string &path, Config &out, std::string &err)
              : k == "events_wait_ms" ? number(v, "events_wait_ms", 100, 60000, wait, err) && (out.events_wait_ms = (int)wait, true)
              : k == "database"       ? database(v, out.db, err)
              : k == "voice"          ? voice(v, out.voice, voice_old, err)
+             : k == "voice_only"     ? (v.IsScalar() && (v.Scalar() == "true" || v.Scalar() == "false")
+                                            ? (out.voice_only = v.Scalar() == "true", true)
+                                            : (err = "voice_only is true or false", false))
              : k == "shop"           ? shop(v, out.stripe_api, err)
                                      : (err = "unknown setting " + k, false);
     }
@@ -226,6 +233,10 @@ bool load_config(const std::string &path, Config &out, std::string &err)
     }
     if (ok && out.data_dir.empty()) {
         err = "data_dir is required";
+        ok = false;
+    }
+    if (ok && out.voice_only && !out.voice.on) {
+        err = "voice_only with voice: false leaves nothing to do";
         ok = false;
     }
     if (!ok)

@@ -40,9 +40,13 @@ constexpr int HISTORY_DEFAULT = 50, HISTORY_MAX = 100;
 constexpr int EVENTS_MAX = 200;
 constexpr int64_t EVENTS_KEEP_MS = 7LL * 24 * 3600 * 1000;
 
+struct VoiceServer {
+    std::string id, address, secret, location;
+};
+
 /* What /pond/v1/info says this Pond speaks (docs/design.md, "Versions"). PROTOCOL counts additions within /pond/v1; a change
  * an older Puddle would misread gets a new path instead. FEATURES names the optional parts this Pond has. */
-constexpr int PROTOCOL = 17; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
+constexpr int PROTOCOL = 18; /* 2: roles (docs/design.md, "Roles"); 3: receipts, and the Pond's key in `pond` ("Receipts");
                              * 4: channels' `kind`, and voice channels (docs/voice.md) where `features` says `voice`;
                              * 5: sealed requests and answers, receipts v2, and `seal_key` in `pond` (the protocol's spec/09);
                              * 6: pictures, the Pond's `icon` and members' profile pictures ("Pictures");
@@ -68,11 +72,13 @@ constexpr int PROTOCOL = 17; /* 2: roles (docs/design.md, "Roles"); 3: receipts,
                              *    `message_reactions`, and the permissions add_reactions and mention_everyone;
                              * 16: who is typing: POST /pond/v1/channels/{channel}/typing and the event `typing`, where `features` says
                              *    `typing`
- * 17: a picture's thumbnail ("Thumbnails") */
-constexpr std::array<const char *, 23> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
+ * 17: a picture's thumbnail ("Thumbnails");
+                             * 18: joining with a passphrase: /join/v1/ (the protocol's spec/15) and
+                             *    POST /pond/v1/admin/invites/passphrase, and `passphrase` with the invites */
+constexpr std::array<const char *, 24> FEATURES{"files", "roles", "receipts", "sealed", "pictures", "channel_roles", "role_permissions", "pages",
                                                 "role_colors", "overrides", "page_kinds", "applications", "shop", "voice_moderation",
                                                 "message_edits", "addresses", "key_chain", "unlock", "replies", "reactions", "mentions",
-                                                "typing", "thumbnails"}; /* and "voice", when voice is on */
+                                                "typing", "thumbnails", "passphrase"}; /* and "voice", when voice is on */
 
 /* Direct messages (docs/dms.md, dms.cpp): relayed, never stored. */
 constexpr size_t DM_SEALED_MAX = 128 * 1024;           /* a sealed letter, as base64: a message with ten files' previews fits */
@@ -232,6 +238,7 @@ std::string new_token();
 bool token_ok(const std::string &s);
 
 /* What a handler answers: an HTTP status, and a JSON body ("" for none). */
+constexpr int UNKNOWN = -1; /* the status of an answer that must look like a path that does not exist */
 struct Answer {
     int status = 200;
     std::string body;
@@ -361,8 +368,10 @@ public:
     /* What an operator or administrator, or a member whose roles allow it, does from the app; `by` is checked to have the
      * permission first (the routes), and rank and the order of roles here. */
     Task<Answer> admin_pond(std::string by, std::optional<std::string> name, std::optional<std::string> description);
-    Task<Answer> admin_channel_create(std::string by, std::string name, std::string topic, std::string kind = "text");
-    Task<Answer> admin_channel_edit(std::string by, int64_t channel, std::optional<std::string> name, std::optional<std::string> topic);
+    Task<Answer> admin_channel_create(std::string by, std::string name, std::string topic, std::string kind = "text",
+                                      std::string voice_server = "");
+    Task<Answer> admin_channel_edit(std::string by, int64_t channel, std::optional<std::string> name, std::optional<std::string> topic,
+                                    std::optional<std::string> voice_server = std::nullopt);
     Task<Answer> admin_channel_delete(std::string by, int64_t channel);
     Task<Answer> admin_remove(std::string by, std::string member, bool ban, std::string reason);
     Task<Answer> admin_bans();
@@ -375,6 +384,13 @@ public:
      * limit) and `expires_ms` (0: never); one revoked. */
     Task<Answer> admin_invites();
     Task<Answer> admin_invite_create(std::string by, int max_uses, int64_t expires_ms);
+    /* joining with a passphrase (joining.cpp): the two steps anyone may ask, and setting it. A status of UNKNOWN is "no such path".
+     * passphrase_set("") takes it, and the unused codes, away; no passphrase to admin_passphrase makes a code. */
+    Task<Answer> join_start(std::string body);
+    Task<Answer> join_finish(std::string body);
+    Task<Outcome> passphrase_set(std::string passphrase);
+    Task<Outcome> passphrase_code(std::shared_ptr<std::string> code);
+    Task<Answer> admin_passphrase(std::string by, std::optional<std::string> passphrase);
     Task<Answer> admin_invite_revoke(std::string by, std::string token);
     Task<Answer> admin_unban(std::string by, std::string member);
     /* Roles for channels (channel_roles.cpp; docs/design.md, "Roles for channels"): named by operators and administrators,
@@ -477,7 +493,9 @@ public:
 
     Task<Outcome> set_name(std::string name, std::optional<std::string> description);
     /* `kind`: "text" or "voice" (only while voice is on) */
-    Task<Outcome> channel_create(std::string name, std::string topic, std::string kind = "text");
+    /* `voice_server`: a voice channel's choice of server: "" any, "AU", "AU-WA", "pond" (the Pond itself) or a voice server's id */
+    Task<Outcome> channel_create(std::string name, std::string topic, std::string kind = "text", std::string voice_server = "");
+    Task<Outcome> channel_voice(std::string name, std::string voice_server);
     Task<Outcome> channel_rename(std::string name, std::string to);
     Task<Outcome> channel_topic(std::string name, std::string topic);
     Task<Outcome> channel_delete(std::string name);
@@ -522,7 +540,18 @@ public:
 
     /* ---- voice channels (voice.h) ---- */
 
-    /* Voice channels may be made (pondd: built with voice, and `voice` not false). */
+    /* The voice servers added to this Pond (voiceserver.h), not counting itself */
+    Task<std::vector<VoiceServer>> voice_servers();
+    /* by the link a voice server prints; "" and its id in `id`, or why not */
+    Task<Outcome> voice_server_add(std::string link, std::string *id);
+    Task<Outcome> voice_server_remove(std::string id);
+    /* where it says it is */
+    Task<> voice_server_location(std::string id, std::string location);
+    /* what a voice channel may use */
+    Task<std::string> voice_choice(int64_t channel);
+    /* The voice servers there are, as a JSON array for /info; set by pondd with voice_now */
+    std::function<std::string()> voice_servers_now;
+    /* Voice channels may be made (`voice` not false, and the Pond can carry voice or has a voice server). */
     bool voice_on = false;
     /* Who is in which voice channel now, as a JSON array for /info, leaving out the channels given; set by pondd while voice is on. */
     std::function<std::string(const std::set<int64_t> &)> voice_now;
@@ -545,6 +574,16 @@ public:
     void stop();
 
 private:
+    struct Offer {
+        std::string name; /* the settings row */
+        unsigned char ca[32], cb[32], ke[16];
+    };
+    struct Attempt {
+        std::vector<Offer> offers;
+        int64_t expires = 0;
+    };
+    std::mutex attempts_mu_;
+    std::map<std::string, Attempt> attempts_;
     /* One request for events, waiting. Whoever sets `done` first (news, the time running out, or stopping) resumes it. */
     struct Waiter {
         int64_t after;

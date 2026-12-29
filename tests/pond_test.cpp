@@ -259,7 +259,7 @@ int main()
 
     a = pond.call(&ann, "GET", "/pond/v1/info");
     CHECK(a.status == 200 && has(a.body, "Ann B"));
-    CHECK(num_of(a.body, "protocol") == 17 && has(a.body, "\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
+    CHECK(num_of(a.body, "protocol") == 18 && has(a.body, "\"features\":[\"files\",\"roles\",\"receipts\",\"sealed\""));
     CHECK(receipt(a, P) == Receipt::OK);
     Reply b;
     /* no receipt for what anyone may be told: a failed check, a join that did not work */
@@ -1043,7 +1043,7 @@ int main()
         /* ---- editing and deleting messages, and the message log (protocol 14, docs/design.md, "Editing and deleting messages") ---- */
         {
             a = pond.call(&kim, "GET", "/pond/v1/info");
-            CHECK(has(a.body, "\"protocol\":17") && has(a.body, "\"message_edits\""));
+            CHECK(has(a.body, "\"protocol\":18") && has(a.body, "\"message_edits\""));
             const int64_t gen = channel_id(kim, "general");
             const std::string GC = "/pond/v1/channels/" + std::to_string(gen);
             /* a small file, sent whole, for a message to carry */
