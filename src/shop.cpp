@@ -314,7 +314,8 @@ Task<Answer> Service::shop_buy(std::string member, int64_t page, int64_t item, i
 {
     if (quantity < 1 || quantity > 100)
         co_return bad("buy 1 to 100 at once");
-    if (!send_limit_.take(member, now_ms()))
+    const bool may_send = co_await send_limit(member);
+    if (!may_send)
         co_return fail(429, "slow_down");
     std::string title, currency, key, pond_name;
     int64_t order = 0, unit = 0;

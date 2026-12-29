@@ -29,13 +29,19 @@ shares one library with Puddle and Levee, libpuddle-proto (the protocol's bytes)
 clone with `--recurse-submodules`, or run `git submodule update --init`.
 
 ```sh
-brew install mariadb openssl hiredis jsoncpp yaml-cpp
-# or: apt install mariadb-server libmariadb-dev libssl-dev libhiredis-dev libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev
+brew install mariadb openssl hiredis jsoncpp yaml-cpp qrencode
+# or: apt install mariadb-server libmariadb-dev libssl-dev libhiredis-dev libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev libqrencode-dev
 scripts/build.sh                           # builds and runs the tests (each test starts a throwaway MariaDB and pondd)
 ```
 
 The end-to-end test also needs a built Puddle to join the Pond with: it looks for `../puddle/build/puddled` (set
 `-DPUDDLED=` for another), and is skipped without one.
+
+## Several pondds
+
+One `pondd` needs only MariaDB. To run several behind a load balancer, on Kubernetes with an autoscaler for instance, add
+Redis or Valkey (`redis:` in `pond.yaml`), give them all the same data folder, and put voice on voice servers.
+[The wiki](https://www.ezp2p.org/wiki/pond/scaling/) says how, and [dist/kubernetes](dist/kubernetes) has manifests.
 
 ## Upgrades
 

@@ -8,7 +8,7 @@
 FROM debian:trixie-slim AS build
 RUN apt-get update \
  && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
-      libssl-dev libmariadb-dev libhiredis-dev libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev \
+      libssl-dev libmariadb-dev libhiredis-dev libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev libqrencode-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY CMakeLists.txt ./
@@ -23,7 +23,7 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
 
 FROM debian:trixie-slim
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libssl3t64 libmariadb3 libhiredis1.1.0 libjsoncpp26 libyaml-cpp0.8 libuuid1 zlib1g \
+ && apt-get install -y --no-install-recommends libssl3t64 libmariadb3 libhiredis1.1.0 libjsoncpp26 libyaml-cpp0.8 libuuid1 zlib1g libqrencode4 \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin pond \
  && mkdir /data && chown pond:pond /data && chmod 700 /data

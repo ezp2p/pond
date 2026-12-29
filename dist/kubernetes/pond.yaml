@@ -1,0 +1,196 @@
+# A Pond on Kubernetes: several pondds behind a horizontal pod autoscaler, with Valkey for what they share
+# (https://www.ezp2p.org/wiki/pond/scaling/ says more).
+#
+#   1. Set POND_ADDRESS, POND_NAME and the database password below, and a ReadWriteMany storage class on the volume.
+#   2. kubectl apply -f pond.yaml
+#   3. kubectl exec deploy/pond -- pondctl invite create        the pond://... link to give out
+#
+# MariaDB here is one pod, to be complete: use your own if you have one. The autoscaler grows pondd only.
+# Voice channels need a voice server, a pondd of its own (voice-server.yaml); without one the Pond is text and files.
+
+apiVersion: v1
+kind: Secret
+metadata:
+  name: pond
+stringData:
+  db-password: change-me-to-something-long
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pond
+data:
+  POND_ADDRESS: pond.example.org   # how people reach the Service below, host[:port]
+  POND_NAME: My Pond               # given on the first start; change it later with pondctl
+  POND_DB_HOST: pond-db
+  POND_REDIS_HOST: pond-valkey
+---
+# The Pond's key, certificate, files, pictures and pond.yaml: every pondd uses the same ones, hence ReadWriteMany.
+# Back it up with the database.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pond-data
+spec:
+  accessModes: [ReadWriteMany]
+  # storageClassName: nfs        # one of your cluster's that does ReadWriteMany
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pond
+spec:
+  selector:
+    matchLabels: { app: pond }
+  strategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels: { app: pond }
+    spec:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        # the chat port is 443, and pondd does not run as root
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+      containers:
+        - name: pond
+          image: ghcr.io/ezp2p/pond:dev
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef: { name: pond }
+          env:
+            - name: POND_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: pond, key: db-password }
+          ports:
+            - { containerPort: 443 }
+          # every HTTP request without a member's signature is "not found", so ask only whether the port answers
+          startupProbe:
+            tcpSocket: { port: 443 }
+            periodSeconds: 2
+            failureThreshold: 90
+          readinessProbe:
+            tcpSocket: { port: 443 }
+          livenessProbe:
+            tcpSocket: { port: 443 }
+            periodSeconds: 20
+          resources:
+            requests: { cpu: 250m, memory: 128Mi }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: pond-data }
+---
+# Each pondd opens up to 16 database connections (database.connections in pond.yaml), and MariaDB takes 151 unless told
+# more: raise max_connections before raising maxReplicas much.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: pond
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: pond
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: { type: Utilization, averageUtilization: 70 }
+---
+# TLS ends in pondd (it makes its own certificate). Any pondd can answer any request: no sticky sessions.
+apiVersion: v1
+kind: Service
+metadata:
+  name: pond
+spec:
+  type: LoadBalancer
+  selector: { app: pond }
+  ports:
+    - { name: chat, port: 443, targetPort: 443 }
+---
+# Nothing Valkey holds needs keeping: losing it is like restarting a single pondd. It must not evict keys.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pond-valkey
+spec:
+  selector:
+    matchLabels: { app: pond-valkey }
+  template:
+    metadata:
+      labels: { app: pond-valkey }
+    spec:
+      containers:
+        - name: valkey
+          image: valkey/valkey:8
+          args: ["--save", "", "--appendonly", "no", "--maxmemory-policy", "noeviction"]
+          ports:
+            - { containerPort: 6379 }
+          readinessProbe:
+            tcpSocket: { port: 6379 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pond-valkey
+spec:
+  selector: { app: pond-valkey }
+  ports:
+    - { port: 6379 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: pond-db
+spec:
+  serviceName: pond-db
+  selector:
+    matchLabels: { app: pond-db }
+  template:
+    metadata:
+      labels: { app: pond-db }
+    spec:
+      containers:
+        - name: mariadb
+          image: mariadb:11
+          env:
+            - { name: MARIADB_DATABASE, value: pond }
+            - { name: MARIADB_USER, value: pond }
+            - { name: MARIADB_RANDOM_ROOT_PASSWORD, value: "1" }
+            - name: MARIADB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: pond, key: db-password }
+          ports:
+            - { containerPort: 3306 }
+          readinessProbe:
+            exec: { command: [healthcheck.sh, --connect, --innodb_initialized] }
+          volumeMounts:
+            - { name: db, mountPath: /var/lib/mysql }
+  volumeClaimTemplates:
+    - metadata:
+        name: db
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pond-db
+spec:
+  clusterIP: None
+  selector: { app: pond-db }
+  ports:
+    - { port: 3306 }

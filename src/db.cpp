@@ -4,6 +4,8 @@
 
 #include <trantor/utils/Logger.h>
 
+#include <mysql.h>
+
 namespace pond {
 
 using drogon::orm::DrogonDbException;
@@ -207,8 +209,46 @@ DbPtr connect_db(const DbConfig &cfg)
     return db;
 }
 
-bool migrate(const DbPtr &db, std::string &err)
+/* Held for as long as it lives: pondds starting together (docs/scaling.md) must not run the same step twice. A lock of
+ * MariaDB's belongs to its connection, so this has one of its own, apart from the pool. */
+class UpgradeLock {
+public:
+    bool take(const DbConfig &cfg, std::string &err)
+    {
+        if (!(c_ = mysql_init(nullptr)) || !mysql_real_connect(c_, cfg.host.c_str(), cfg.user.c_str(), cfg.password.c_str(),
+                                                               cfg.name.c_str(), cfg.port, nullptr, 0)) {
+            err = std::string("database: ") + (c_ ? mysql_error(c_) : "out of memory");
+            return false;
+        }
+        for (;;) { /* another is upgrading: wait for it, however long its steps take */
+            if (mysql_query(c_, "SELECT GET_LOCK(CONCAT('pond_upgrade.', DATABASE()), 5)") != 0) {
+                err = std::string("database: ") + mysql_error(c_);
+                return false;
+            }
+            MYSQL_RES *r = mysql_store_result(c_);
+            MYSQL_ROW row = r ? mysql_fetch_row(r) : nullptr;
+            const bool got = row && row[0] && row[0][0] == '1';
+            if (r)
+                mysql_free_result(r);
+            if (got)
+                return true;
+        }
+    }
+    ~UpgradeLock()
+    {
+        if (c_)
+            mysql_close(c_); /* and the lock with it */
+    }
+
+private:
+    MYSQL *c_ = nullptr;
+};
+
+bool migrate(const DbPtr &db, const DbConfig &cfg, std::string &err)
 {
+    UpgradeLock lock;
+    if (!lock.take(cfg, err))
+        return false;
     try {
         db->execSqlSync("CREATE TABLE IF NOT EXISTS schema_version (version INT NOT NULL) ENGINE=InnoDB");
         auto r = db->execSqlSync("SELECT version FROM schema_version");

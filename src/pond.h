@@ -8,6 +8,7 @@
 #include "db.h"
 #include "key.h"
 #include "ratelimit.h"
+#include "shared.h"
 
 #include <drogon/utils/coroutine.h>
 #include <trantor/net/EventLoop.h>
@@ -298,6 +299,9 @@ public:
     /* `timers` runs the waits for events and the watch; it must be running while those are used (pondd's main loop). */
     Service(DbPtr db, PondKey key, std::string data_dir, trantor::EventLoop *timers = nullptr);
     const PondKey &key() const { return key_; }
+    /* What this pondd shares with the Pond's others (shared.h): its own memory, unless said before anything else is done */
+    void share(std::shared_ptr<Shared> shared);
+    Shared &shared() { return *shared_; }
     /* Unlocking a locked Pond (locked.h): whether `member` may, and whether their Puddle has given its key; and giving it. Only an
      * operator allowed with `pondctl key allow`. */
     Task<Answer> unlock_state(std::string member);
@@ -578,12 +582,10 @@ private:
         std::string name; /* the settings row */
         unsigned char ca[32], cb[32], ke[16];
     };
+    /* A join with a passphrase, between its two steps: kept in `shared_`, as either may reach any pondd */
     struct Attempt {
         std::vector<Offer> offers;
-        int64_t expires = 0;
     };
-    std::mutex attempts_mu_;
-    std::map<std::string, Attempt> attempts_;
     /* One request for events, waiting. Whoever sets `done` first (news, the time running out, or stopping) resumes it. */
     struct Waiter {
         int64_t after;
@@ -600,31 +602,21 @@ private:
     struct Piece;
     struct Following;
     struct PieceWait;
-    /* direct messages, in memory (dms.cpp); all under mu_ */
-    struct Seen {
-        int open = 0;        /* requests for events held open now */
-        int64_t last_ms = 0; /* the last one began or ended */
-    };
-    struct NewToday {
-        int64_t day = 0;
-        std::set<std::string> to;
-    };
-    std::map<std::string, Seen> seen_;
-    std::map<std::string, std::deque<std::string>> inbox_;       /* member: {kind, data} for them alone, not yet taken */
-    std::map<std::string, std::set<std::string>> awaiting_;      /* member: who wants to write to them when they are back */
+    /* direct messages and who is following (dms.cpp). Here: the requests for events this pondd holds open, members with
+     * something in their queue since it was last read, and the pieces asked for here. All under mu_. */
+    std::map<std::string, int> open_;
+    std::set<std::string> poked_;
     std::map<std::string, std::shared_ptr<Piece>> pieces_;
-    std::map<std::string, NewToday> new_today_;
-    std::set<std::string> wrote_;                                /* "<from> <to>": has written to them */
-    Keyed dm_limit_{10, 1000};   /* letters: one a second on average, ten at once */
-    Keyed piece_limit_{64, 50};  /* pieces asked for */
-    bool present_locked(const std::string &member, int64_t now) const;
-    bool has_inbox_locked(const std::string &member) const;
-    void push_locked(const std::string &member, const std::string &kind, const std::string &data, std::vector<std::shared_ptr<Waiter>> &wake);
+    int64_t next_present_ = 0;
+    std::shared_ptr<Shared> shared_;
+    void heard(const std::string &message); /* from another pondd, or this one */
+    Task<> piece_arrived(std::string key, std::shared_ptr<Piece> p);
+    Task<> push(std::string member, std::string kind, std::string data);
     /* a request for events from `member` begins (open) or ends */
-    void following(const std::string &member, bool open);
-    std::vector<std::string> take_inbox(const std::string &member);
-    Keyed typing_limit_{3, 500}; /* one every two seconds on average, three at once */
-    void forget_dms(const std::string &member);
+    Task<> following(std::string member, bool open);
+    Task<std::vector<std::string>> take_inbox(std::string member);
+    bool has_inbox_locked(const std::string &member) const;
+    Task<> forget_dms(std::string member);
     Task<std::string> may_write(std::string from, std::string to);
     Task<Answer> enter(Chain chain, std::string invite, std::string profile);
     Task<Answer> enter_once(Chain chain, std::string invite, std::string profile); /* status 0: met another join, try again */
@@ -673,8 +665,8 @@ private:
     std::string files_dir_, pictures_dir_;
     std::string data_dir_;
     trantor::EventLoop *timers_;
-    Keyed send_limit_{20, 200}; /* 5 a second on average, 20 at once */
-    Keyed chunk_limit_{64, 50}; /* chunks sent or fetched: 20 MiB a second on average, 64 at once */
+    Task<bool> send_limit(std::string member);  /* 5 a second on average, 20 at once */
+    Task<bool> chunk_limit(std::string member); /* chunks sent or fetched: 20 MiB a second on average, 64 at once */
     std::mutex mu_;
     std::vector<std::shared_ptr<Waiter>> waiters_;
     int64_t latest_ = 0, oldest_ = 0, next_prune_ = 0, next_mutes_ = 0;

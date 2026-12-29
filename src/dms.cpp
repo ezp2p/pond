@@ -3,7 +3,9 @@
  * never written to the events table; a recipient whose Puddle isn't following now is told about to its senders when it is
  * back (`dm_back`), and they send again. A letter's files are passed the same way, a piece at a time: the recipient asks,
  * the sender is told (`dm_want`) and sends that piece, and the Pond hands it over. All of it lives in pondd's memory, under
- * the Service's lock, and is gone with a restart, which senders allow for by trying again. */
+ * the Service's `shared_` (shared.h: this process's memory, or Redis when several pondds serve the Pond), and is gone with a
+ * restart, which senders allow for by trying again. A request held here is here; anything for it from another pondd comes
+ * as a message (heard). */
 
 #include "pond.h"
 
@@ -18,6 +20,9 @@ using drogon::orm::DrogonDbException;
 using drogon::orm::Result;
 
 namespace {
+
+constexpr int64_t INBOX_KEEP_MS = 24LL * 3600 * 1000, AWAITING_KEEP_MS = 7 * INBOX_KEEP_MS, WROTE_KEEP_MS = 30 * INBOX_KEEP_MS;
+constexpr int64_t PIECE_KEEP_MS = (int64_t)(DM_PIECE_WAIT_S * 1000) + 5000;
 
 int64_t day_of(int64_t ms)
 {
@@ -61,53 +66,95 @@ struct Service::PieceWait {
     void await_resume() {}
 };
 
-bool Service::present_locked(const std::string &member, int64_t now) const
+void Service::share(std::shared_ptr<Shared> shared)
 {
-    auto it = seen_.find(member);
-    return it != seen_.end() && (it->second.open > 0 || now - it->second.last_ms <= DM_PRESENT_MS);
+    shared_ = std::move(shared);
+    shared_->on_message([this](const std::string &m) { heard(m); });
 }
 
-void Service::push_locked(const std::string &member, const std::string &kind, const std::string &data,
-                          std::vector<std::shared_ptr<Waiter>> &wake)
+Task<bool> Service::send_limit(std::string member)
 {
-    auto &box = inbox_[member];
-    if (box.size() >= DM_INBOX_MAX)
-        box.pop_front(); /* a Puddle that isn't taking them: the oldest go, and their senders try again */
-    box.push_back("{\"kind\":" + jstr(kind) + ",\"data\":" + data + "}");
-    std::erase_if(waiters_, [&](const std::shared_ptr<Waiter> &w) {
-        if (w->done)
-            return true;
-        if (w->member != member)
-            return false;
-        wake.push_back(w);
-        return true;
-    });
+    const bool ok = co_await shared_->take("send", member, 20, 200);
+    co_return ok;
 }
 
-void Service::following(const std::string &member, bool open)
+Task<bool> Service::chunk_limit(std::string member)
 {
+    const bool ok = co_await shared_->take("chunk", member, 64, 50);
+    co_return ok;
+}
+
+/* "inbox <member>": something is waiting for them. "piece <key>": the piece asked for under that key has come. */
+void Service::heard(const std::string &message)
+{
+    const size_t at = message.find(' ');
+    if (at == std::string::npos)
+        return;
+    const std::string what = message.substr(0, at), about = message.substr(at + 1);
     std::vector<std::shared_ptr<Waiter>> wake;
+    std::shared_ptr<Piece> p;
     {
         std::lock_guard<std::mutex> g(mu_);
-        const int64_t now = now_ms();
-        if (open && !present_locked(member, now)) {
-            /* back: those who wanted to write to them try again now */
-            auto it = awaiting_.find(member);
-            if (it != awaiting_.end()) {
-                const std::string data = "{\"member\":" + jstr(member) + "}";
-                for (const std::string &sender : it->second)
-                    push_locked(sender, "dm_back", data, wake);
-                awaiting_.erase(it);
-            }
+        if (what == "inbox" && open_.count(about)) {
+            poked_.insert(about);
+            std::erase_if(waiters_, [&](const std::shared_ptr<Waiter> &w) {
+                if (w->done)
+                    return true;
+                if (w->member != about)
+                    return false;
+                wake.push_back(w);
+                return true;
+            });
+        } else if (what == "piece") {
+            auto it = pieces_.find(about);
+            if (it != pieces_.end())
+                p = it->second;
         }
-        Seen &s = seen_[member];
-        s.open += open ? 1 : -1;
-        if (s.open < 0)
-            s.open = 0;
-        s.last_ms = now;
     }
     for (auto &w : wake)
         w->wake();
+    if (p)
+        drogon::async_run([this, about, p]() -> Task<> { co_await piece_arrived(about, p); });
+}
+
+Task<> Service::piece_arrived(std::string key, std::shared_ptr<Piece> p)
+{
+    std::string bytes = co_await shared_->getdel("bytes:" + key);
+    if (p->done || bytes.empty())
+        co_return;
+    p->bytes = std::move(bytes);
+    p->got = true;
+    p->wake();
+}
+
+Task<> Service::push(std::string member, std::string kind, std::string data)
+{
+    const std::string item = "{\"kind\":" + jstr(kind) + ",\"data\":" + data + "}";
+    /* a Puddle that isn't taking them: the oldest go, and their senders try again */
+    co_await shared_->push("inbox:" + member, item, DM_INBOX_MAX, INBOX_KEEP_MS);
+    co_await shared_->publish("inbox " + member);
+}
+
+Task<> Service::following(std::string member, bool open)
+{
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        if (open) {
+            open_[member]++;
+        } else if (--open_[member] <= 0) {
+            open_.erase(member);
+            poked_.erase(member);
+        }
+    }
+    const int64_t now = now_ms();
+    const bool was = co_await shared_->mark_present(member, now + DM_PRESENT_MS, now);
+    if (!open || was)
+        co_return;
+    /* back: those who wanted to write to them try again now */
+    const std::vector<std::string> senders = co_await shared_->take_set("awaiting:" + member);
+    const std::string data = "{\"member\":" + jstr(member) + "}";
+    for (const std::string &sender : senders)
+        co_await push(sender, "dm_back", data);
 }
 
 Task<Answer> Service::typing(std::string member, int64_t channel)
@@ -117,27 +164,19 @@ Task<Answer> Service::typing(std::string member, int64_t channel)
         const int64_t may = co_await permissions_in(member, channel);
         if (live.empty() || !(may & VIEW_CHANNELS))
             co_return fail(404, "no_channel");
-        if (!(may & SEND_MESSAGES) || muted_until(member) >= 0 || !typing_limit_.take(member, now_ms()))
+        if (!(may & SEND_MESSAGES) || muted_until(member) >= 0)
             co_return Answer{204, ""}; /* nobody is told, and there is nothing for the writer to do about it */
-        std::vector<std::string> here;
-        {
-            std::lock_guard<std::mutex> g(mu_);
-            const int64_t now = now_ms();
-            for (const auto &[id, seen] : seen_)
-                if (id != member && present_locked(id, now))
-                    here.push_back(id);
-        }
+        const bool may_tell = co_await shared_->take("typing", member, 3, 500); /* one every two seconds on average, three at once */
+        if (!may_tell)
+            co_return Answer{204, ""};
+        const std::vector<std::string> here = co_await shared_->everyone_present(now_ms());
         const std::string data = "{\"channel\":" + std::to_string(channel) + ",\"member\":" + jstr(member) + "}";
         for (const std::string &to : here) {
-            if (!(co_await permissions_in(to, channel) & VIEW_CHANNELS))
+            if (to == member)
                 continue;
-            std::vector<std::shared_ptr<Waiter>> wake;
-            {
-                std::lock_guard<std::mutex> g(mu_);
-                push_locked(to, "typing", data, wake);
-            }
-            for (auto &w : wake)
-                w->wake();
+            const int64_t theirs = co_await permissions_in(to, channel);
+            if (theirs & VIEW_CHANNELS)
+                co_await push(to, "typing", data);
         }
         co_return Answer{204, ""};
     } catch (const DrogonDbException &e) {
@@ -146,30 +185,25 @@ Task<Answer> Service::typing(std::string member, int64_t channel)
     }
 }
 
-std::vector<std::string> Service::take_inbox(const std::string &member)
+Task<std::vector<std::string>> Service::take_inbox(std::string member)
 {
-    std::lock_guard<std::mutex> g(mu_);
-    auto it = inbox_.find(member);
-    if (it == inbox_.end())
-        return {};
-    std::vector<std::string> out(it->second.begin(), it->second.end());
-    inbox_.erase(it);
-    return out;
+    {
+        std::lock_guard<std::mutex> g(mu_);
+        poked_.erase(member); /* before reading: what comes after this is heard of again */
+    }
+    std::vector<std::string> out = co_await shared_->take_all("inbox:" + member);
+    co_return out;
 }
 
 bool Service::has_inbox_locked(const std::string &member) const
 {
-    auto it = inbox_.find(member);
-    return it != inbox_.end() && !it->second.empty();
+    return poked_.count(member) != 0;
 }
 
-void Service::forget_dms(const std::string &member)
+Task<> Service::forget_dms(std::string member)
 {
-    std::lock_guard<std::mutex> g(mu_);
-    inbox_.erase(member);
-    awaiting_.erase(member);
-    for (auto &[to, senders] : awaiting_)
-        senders.erase(member);
+    co_await shared_->take_all("inbox:" + member);
+    co_await shared_->take_set("awaiting:" + member);
 }
 
 Task<Service::DmSettings> Service::dm_settings()
@@ -233,36 +267,25 @@ Task<Answer> Service::dm_send(std::string from, std::string to, std::string id, 
         co_return fail(500, "database");
     }
     const int64_t now = now_ms();
-    if (!dm_limit_.take(from, now))
+    const bool may_send = co_await shared_->take("dm", from, 10, 1000); /* one a second on average, ten at once */
+    if (!may_send)
         co_return fail(429, "slow_down");
-    std::vector<std::shared_ptr<Waiter>> wake;
-    bool relayed;
-    {
-        std::lock_guard<std::mutex> g(mu_);
-        /* someone new to them, who hasn't written to them first: at most DM_NEW_PER_DAY a day (docs/dms.md, "Limits") */
-        if (!wrote_.count(to + " " + from)) {
-            NewToday &n = new_today_[from];
-            if (n.day != day_of(now))
-                n.day = day_of(now), n.to.clear();
-            if (!n.to.count(to)) {
-                if (n.to.size() >= DM_NEW_PER_DAY)
-                    co_return fail(429, "too_many_new");
-                n.to.insert(to);
-            }
-        }
-        if (wrote_.size() < DM_PAIRS_MAX)
-            wrote_.insert(from + " " + to);
-        relayed = present_locked(to, now);
-        if (relayed)
-            push_locked(to, "dm",
-                        "{\"id\":" + jstr(id) + ",\"from\":" + jstr(from) + ",\"kid\":" + jstr(kid) + ",\"enc\":" + jstr(enc) +
-                            ",\"sealed\":" + jstr(sealed) + ",\"ts\":" + std::to_string(now) + "}",
-                        wake);
-        else if (awaiting_[to].size() < DM_AWAITING_MAX)
-            awaiting_[to].insert(from);
+    /* someone new to them, who hasn't written to them first: at most DM_NEW_PER_DAY a day (docs/dms.md, "Limits") */
+    const std::string theirs = co_await shared_->get("wrote:" + to + " " + from);
+    if (theirs.empty()) {
+        const std::string day = "new:" + std::to_string(day_of(now)) + ":" + from;
+        const bool room = co_await shared_->add(day, to, DM_NEW_PER_DAY, 2 * INBOX_KEEP_MS);
+        if (!room)
+            co_return fail(429, "too_many_new");
     }
-    for (auto &w : wake)
-        w->wake();
+    co_await shared_->put("wrote:" + from + " " + to, "1", WROTE_KEEP_MS);
+    const bool relayed = co_await shared_->present(to, now);
+    if (relayed)
+        co_await push(to, "dm",
+                      "{\"id\":" + jstr(id) + ",\"from\":" + jstr(from) + ",\"kid\":" + jstr(kid) + ",\"enc\":" + jstr(enc) +
+                          ",\"sealed\":" + jstr(sealed) + ",\"ts\":" + std::to_string(now) + "}");
+    else
+        co_await shared_->add("awaiting:" + to, from, DM_AWAITING_MAX, AWAITING_KEEP_MS);
     const std::string said = relayed ? "true" : "false";
     co_return Answer{200, "{\"id\":" + jstr(id) + ",\"relayed\":" + said + "}"};
 }
@@ -322,31 +345,42 @@ Task<Answer> Service::dm_piece_get(std::string to, std::string from, std::string
         LOG_ERROR << "database: " << e.base().what();
         co_return fail(500, "database");
     }
-    if (!piece_limit_.take(to, now_ms()))
+    const bool may_ask = co_await shared_->take("piece", to, 64, 50);
+    if (!may_ask)
         co_return fail(429, "slow_down");
     auto p = std::make_shared<Piece>();
     const std::string key = piece_key(to, from, letter, n, part);
-    std::vector<std::shared_ptr<Waiter>> wake;
     {
         std::lock_guard<std::mutex> g(mu_);
         if (pieces_.size() >= DM_PIECES_MAX || pieces_.count(key))
             co_return fail(429, "slow_down");
-        if (!present_locked(from, now_ms()))
-            co_return fail(409, "away"); /* their Puddle isn't following: ask again once it writes */
         pieces_[key] = p;
-        push_locked(from, "dm_want",
-                    "{\"to\":" + jstr(to) + ",\"letter\":" + jstr(letter) + ",\"file\":" + std::to_string(n) + ",\"part\":" + jstr(part) + "}",
-                    wake);
     }
-    for (auto &w : wake)
-        w->wake();
-    if (timers_)
-        co_await PieceWait{p, timers_, DM_PIECE_WAIT_S};
+    std::string refused;
+    const bool there = co_await shared_->present(from, now_ms());
+    if (!there) {
+        refused = "away"; /* their Puddle isn't following: ask again once it writes */
+    } else {
+        const bool first = co_await shared_->claim("piece:" + key, "1", PIECE_KEEP_MS); /* asked for once, across pondds */
+        if (!first)
+            refused = "slow_down";
+    }
+    if (refused.empty()) {
+        co_await push(from, "dm_want",
+                      "{\"to\":" + jstr(to) + ",\"letter\":" + jstr(letter) + ",\"file\":" + std::to_string(n) + ",\"part\":" + jstr(part) + "}");
+        if (timers_)
+            co_await PieceWait{p, timers_, DM_PIECE_WAIT_S};
+        co_await shared_->getdel("piece:" + key);
+    }
     {
         std::lock_guard<std::mutex> g(mu_);
         auto it = pieces_.find(key);
         if (it != pieces_.end() && it->second == p)
             pieces_.erase(it);
+    }
+    if (!refused.empty()) {
+        const int status = refused == "away" ? 409 : 429;
+        co_return fail(status, refused.c_str());
     }
     if (!p->got)
         co_return fail(409, "away");
@@ -355,20 +389,12 @@ Task<Answer> Service::dm_piece_get(std::string to, std::string from, std::string
 
 Task<Answer> Service::dm_piece_put(std::string from, std::string to, std::string letter, int n, std::string part, std::string bytes)
 {
-    std::shared_ptr<Piece> p;
-    {
-        std::lock_guard<std::mutex> g(mu_);
-        auto it = pieces_.find(piece_key(to, from, letter, n, part));
-        if (it == pieces_.end())
-            co_return fail(404, "not_asked"); /* nobody waits for it (any more) */
-        p = it->second;
-        pieces_.erase(it);
-    }
-    if (p->done)
-        co_return fail(404, "not_asked");
-    p->bytes = std::move(bytes);
-    p->got = true;
-    p->wake();
+    const std::string key = piece_key(to, from, letter, n, part);
+    const std::string asked = co_await shared_->getdel("piece:" + key);
+    if (asked.empty())
+        co_return fail(404, "not_asked"); /* nobody waits for it (any more) */
+    co_await shared_->put("bytes:" + key, std::move(bytes), PIECE_KEEP_MS);
+    co_await shared_->publish("piece " + key);
     co_return Answer{204, ""};
 }
 

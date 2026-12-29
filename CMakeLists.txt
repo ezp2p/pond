@@ -60,6 +60,8 @@ if(NOT TARGET yaml-cpp::yaml-cpp AND TARGET yaml-cpp)   # before 0.8 (Debian 12)
   add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
 endif()
 find_package(OpenSSL 3 REQUIRED)
+# MariaDB's client, also used on its own for the lock an upgrade holds (src/db.cpp)
+find_path(MARIADB_INCLUDE mysql.h PATH_SUFFIXES mariadb mysql REQUIRED)
 
 # libpuddle-proto: the protocol's bytes (ids, chains, signatures, receipts, sealing), shared with Puddle and Levee. A git
 # submodule: `git submodule update --init` after cloning.
@@ -108,6 +110,7 @@ add_library(pond_lib STATIC
   src/locked.cpp
   src/seal.cpp
   src/ratelimit.cpp
+  src/shared.cpp
   src/roles.cpp
   src/joining.cpp
   src/channel_roles.cpp
@@ -124,6 +127,7 @@ add_library(pond_lib STATIC
   src/voice.cpp
   src/voiceserver.cpp)
 target_include_directories(pond_lib PUBLIC src)
+target_include_directories(pond_lib PRIVATE ${MARIADB_INCLUDE})
 if(POND_DATACHANNEL)
   # the forwarder itself, shared with Lagoon
   set(PUDDLE_SFU_DATACHANNEL ${POND_DATACHANNEL})
@@ -140,8 +144,17 @@ add_executable(pondd src/pondd.cpp)
 target_link_libraries(pondd PRIVATE pond_lib)
 # names in the crash backtrace (src/crash.h), also in the stripped image: strip keeps the dynamic symbols
 target_link_options(pondd PRIVATE -rdynamic)
-add_executable(pondctl src/pondctl.cpp)
+add_executable(pondctl src/pondctl.cpp src/qr.cpp)
 target_link_libraries(pondctl PRIVATE pond_lib)
+
+# join and invite links are printed as QR codes too, where libqrencode is found
+find_library(QRENCODE_LIBRARY qrencode)
+find_path(QRENCODE_INCLUDE qrencode.h)
+if(QRENCODE_LIBRARY AND QRENCODE_INCLUDE)
+  target_compile_definitions(pondctl PRIVATE HAVE_QRENCODE)
+  target_include_directories(pondctl PRIVATE ${QRENCODE_INCLUDE})
+  target_link_libraries(pondctl PRIVATE ${QRENCODE_LIBRARY})
+endif()
 install(TARGETS pondd pondctl RUNTIME DESTINATION bin)
 
 # --- tests: each starts a throwaway MariaDB and a real pondd (tests/harness.h) ----------
@@ -151,7 +164,7 @@ set(PUDDLED ${CMAKE_CURRENT_SOURCE_DIR}/../puddle/build/puddled CACHE FILEPATH "
 enable_testing()
 # protocol checks Pond against the Puddle Protocol's test vectors, from the submodule third_party/protocol (or
 # POND_PROTOCOL_DIR).
-foreach(t config identity protocol pond e2e voice)
+foreach(t config identity protocol pond e2e voice scale)
   add_executable(${t}_test tests/${t}_test.cpp)
   target_link_libraries(${t}_test PRIVATE pond_lib OpenSSL::SSL)
   target_compile_options(${t}_test PRIVATE -Wall -Wextra)
@@ -162,4 +175,5 @@ foreach(t config identity protocol pond e2e voice)
 endforeach()
 add_dependencies(pond_test pondd pondctl)
 add_dependencies(e2e_test pondd pondctl)
+add_dependencies(scale_test pondd pondctl)
 add_dependencies(voice_test pondd pondctl) # voice is skipped (77) when built without voice

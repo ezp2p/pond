@@ -21,7 +21,7 @@ DbPtr connect_db(const DbConfig &cfg);
 
 /* Make or bring up to date the Pond's tables, waiting for each statement. false with the reason in `err`, which is also how
  * a database that cannot be reached shows. */
-bool migrate(const DbPtr &db, std::string &err);
+bool migrate(const DbPtr &db, const DbConfig &cfg, std::string &err);
 
 /* Awaits the commit of `tx`, which must be the only reference to it: true if it committed. A transaction in which a
  * statement failed has already been rolled back, and must not be awaited. */

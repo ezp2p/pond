@@ -512,8 +512,8 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
         if (sent.size() > 4096)
             co_return NOT_FOUND;
         if (start) {
-            std::lock_guard<std::mutex> g(strangers_mu_);
-            if (!guesses_.take(now_ms())) /* each go is a guess */
+            const bool may_try = co_await svc_.shared().take("guess", "", 10, 10000); /* each go is a guess */
+            if (!may_try)
                 co_return NOT_FOUND;
         }
         if (start)
@@ -573,9 +573,9 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
     Chain chain;
     if (stranger(k) || k == KEYS) {
         /* checking a chain costs signatures, and anyone can send one: refuse floods before the work */
-        if (stranger(k)) {
-            std::lock_guard<std::mutex> g(strangers_mu_);
-            if (!strangers_.take(now))
+        if (stranger(k)) { /* joins, which anyone may send */
+            const bool may_check = co_await svc_.shared().take("stranger", "", 20, 100);
+            if (!may_check)
                 co_return NOT_FOUND;
         }
         if (!json_ok || !body_chain(json, chain))
@@ -598,6 +598,11 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
         return true;
     };
     Authn authn = authenticate(header, method, target, sent, me, lookup, replay_, now, sig);
+    if (authn == Authn::OK && svc_.shared().distributed()) { /* and not already given to another pondd */
+        const bool fresh = co_await svc_.shared().claim("nonce:" + sig.id + ":" + sig.nonce, "1", 2 * SIG_WINDOW_MS);
+        if (!fresh)
+            authn = Authn::REPLAYED;
+    }
     if (authn != Authn::REJECT) { /* who it says: answers to them are signed */
         signing.nonce = sig.nonce;
         signing.only_ok = stranger(k);
@@ -973,6 +978,7 @@ Task<Answer> Routes::answer(HttpRequestPtr req, Signing &signing)
         }
         if (!voice_)
             co_return fail(404, "no_session");
+        co_await voice_->refresh();
         const int64_t where = voice_->channel_of(member);
         if (!where)
             co_return fail(404, "no_session");
