@@ -17,9 +17,20 @@ struct DbConfig {
     unsigned connections = 16;
 };
 
+/* Redis, or Valkey: what several pondds of one Pond share (shared.h). No host: one pondd, keeping it in memory. */
+struct RedisConfig {
+    std::string host;
+    unsigned port = 6379;
+    std::string username, password;
+    unsigned database = 0;
+};
+
 /* Voice channels (docs/voice.md): `voice: false` turns them off; otherwise a map, every key optional. */
 struct VoiceConfig {
     bool on = true;
+    /* the Pond carries voice itself, as well as through voice servers. Not with `redis`, unless said: it lives in one process. */
+    bool own = true;
+    bool own_given = false;
     unsigned max_in_channel = 0; /* people in one voice channel; 0 = no limit (but the slots: 65535) */
     std::string location;        /* where this voice server is: "", "AU" or "AU-WA" (ISO 3166-2) */
 };
@@ -39,6 +50,7 @@ struct Config {
     int events_wait_ms = 25000; /* how long a request for events is held open */
     DbConfig db;
     VoiceConfig voice;
+    RedisConfig redis;
     /* `voice_only`: no Pond here, only a voice server for one (voiceserver.h); no database */
     bool voice_only = false;
     /* shop: {stripe_api}: where the shop asks Stripe (docs/design.md, "Shop"); only tests change it */

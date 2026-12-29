@@ -27,6 +27,7 @@ namespace pond {
 constexpr int VOICE_TRACKS = 16; /* cameras one member can watch at once: v1 .. v16 */
 
 struct VoiceSettings {
+    bool own = true; /* the Pond carries voice itself (voice.own); not when several pondds serve it */
     unsigned port = 0;           /* the UDP port every connection shares */
     std::string bind;            /* the address to take it on; "" = every one */
     unsigned max_in_channel = 0; /* 0 = no limit but the slots */
@@ -59,6 +60,9 @@ public:
      * "" for none */
     Task<Answer> watch(std::string member, std::string session, std::map<int, std::string> tracks);
     Task<Answer> leave(std::string member, std::string session);
+
+    /* What the other pondds of the Pond last heard from the voice servers, before asking channel_of */
+    Task<> refresh();
 
     /* The voice channel `member` is in; 0 for none */
     int64_t channel_of(const std::string &member);

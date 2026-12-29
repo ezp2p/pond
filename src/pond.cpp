@@ -73,6 +73,7 @@ static Outcome refused(const DrogonDbException &e)
 Service::Service(DbPtr db, PondKey key, std::string data_dir, trantor::EventLoop *timers)
     : db_(std::move(db)), key_(std::move(key)), data_dir_(data_dir), files_dir_(data_dir + "/files"), pictures_dir_(data_dir + "/pictures"), timers_(timers)
 {
+    share(memory_shared());
 }
 
 /* ---- JSON for what is kept ---- */
@@ -567,7 +568,8 @@ Task<Answer> Service::send(std::string member, int64_t channel, std::string in, 
     for (auto &f : files)
         if (!clean_file(f))
             co_return fail(400, "bad_file");
-    if (!send_limit_.take(member, now_ms()))
+    const bool may_send = co_await send_limit(member);
+    if (!may_send)
         co_return fail(429, "slow_down");
     if (int64_t until = muted_until(member); until >= 0) /* muted: nothing they write is posted (docs/design.md, "Muting") */
         co_return Answer{409, "{\"error\":\"muted\",\"until\":" + (until ? std::to_string(until) : std::string("null")) + "}"};
@@ -723,7 +725,7 @@ Task<Outcome> Service::remove_member(std::string id)
         if (!co_await Committed(std::move(tx)))
             co_return "the database did not commit it";
         bump(ev);
-        forget_dms(id); /* nothing more is relayed to or from them */
+        co_await forget_dms(id); /* nothing more is relayed to or from them */
         co_return "";
     } catch (const DrogonDbException &e) {
         if (tx)
@@ -874,17 +876,21 @@ void Service::bump(int64_t id)
         w->wake();
 }
 
-/* Says while a member's Puddle holds a request open on the events: it is following, so direct messages can be relayed to it. */
+/* Says when a request a member's Puddle held open on the events ends: it was following, so direct messages could be
+ * relayed to it. */
 struct Service::Following {
     Service *s;
     std::string member;
-    Following(Service *svc, std::string m) : s(svc), member(std::move(m)) { s->following(member, true); }
-    ~Following() { s->following(member, false); }
+    ~Following()
+    {
+        drogon::async_run([svc = s, m = member]() -> Task<> { co_await svc->following(m, false); });
+    }
 };
 
 Task<Answer> Service::events(int64_t after, std::string member)
 {
-    Following here(this, member);
+    co_await following(member, true);
+    const Following here{this, member};
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
     for (;;) {
         try {
@@ -905,7 +911,7 @@ Task<Answer> Service::events(int64_t after, std::string member)
             if ((oldest > 0 && after + 1 < oldest && (r.empty() || num(r[0][0]) == oldest)) || (r.empty() && latest > after))
                 co_return Answer{200, "{\"reset\":true}"};
             /* direct messages and what goes with them (dms.cpp): for this member alone, from memory, with no number */
-            const std::vector<std::string> mine = take_inbox(member);
+            const std::vector<std::string> mine = co_await take_inbox(member);
             if (!r.empty() || !mine.empty()) {
                 /* an event for one member is left out for the rest, and one about a channel for those who may not see it now
                  * (docs/design.md, "Roles for channels"); the cursor still moves past it. `channels` is written for each member:
@@ -972,14 +978,35 @@ Task<Answer> Service::events(int64_t after, std::string member)
 Task<> Service::tick()
 {
     try {
+        /* what one pondd does for the Pond: whichever claims it */
+        bool prune = false, orders = false;
         if (now_ms() >= next_prune_) {
             next_prune_ = now_ms() + 3600 * 1000;
+            prune = co_await shared_->claim("job:prune", "1", 3500 * 1000);
+        }
+        if (now_ms() >= next_orders_ && !checking_orders_) {
+            next_orders_ = now_ms() + 5000;
+            orders = co_await shared_->claim("job:orders", "1", 4500);
+        }
+        if (now_ms() >= next_present_) { /* those whose requests are held here are still following */
+            next_present_ = now_ms() + 5000;
+            std::vector<std::string> held;
+            {
+                std::lock_guard<std::mutex> g(mu_);
+                for (const auto &[member, n] : open_)
+                    held.push_back(member);
+            }
+            for (const std::string &member : held) {
+                const int64_t now = now_ms();
+                co_await shared_->mark_present(member, now + DM_PRESENT_MS, now);
+            }
+        }
+        if (prune) {
             co_await db_->execSqlCoro("DELETE FROM events WHERE ts_ms < ?", now_ms() - EVENTS_KEEP_MS);
             co_await sweep_files();
             co_await sweep_pictures();
         }
-        if (now_ms() >= next_orders_ && !checking_orders_.exchange(true)) { /* orders waiting on Stripe (shop.cpp), apart from this */
-            next_orders_ = now_ms() + 5000;
+        if (orders && !checking_orders_.exchange(true)) { /* orders waiting on Stripe (shop.cpp), apart from this */
             drogon::async_run([this]() -> Task<> {
                 co_await check_orders();
                 checking_orders_ = false;

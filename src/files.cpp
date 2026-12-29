@@ -125,7 +125,8 @@ Task<Answer> Service::file_put(std::string member, std::string id, int64_t n, st
 {
     if (!file_id_ok(id))
         co_return fail(400, "bad_file");
-    if (!chunk_limit_.take(member, now_ms()))
+    const bool may_move = co_await chunk_limit(member);
+    if (!may_move)
         co_return fail(429, "slow_down");
     try {
         Result r = co_await db_->execSqlCoro("SELECT size, SUBSTRING(chunks, ? * 32 + 1, 32), whole FROM files WHERE id = ?", n, id);
@@ -222,7 +223,8 @@ Task<Answer> Service::file_chunk(std::string member, std::string id, int64_t n)
 {
     if (!file_id_ok(id))
         co_return fail(404, "no_file");
-    if (!chunk_limit_.take(member, now_ms()))
+    const bool may_move = co_await chunk_limit(member);
+    if (!may_move)
         co_return fail(429, "slow_down");
     try {
         if (!co_await may_read(member, id))

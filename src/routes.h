@@ -11,8 +11,6 @@
 #include <drogon/HttpRequest.h>
 #include <drogon/HttpResponse.h>
 
-#include <mutex>
-
 namespace pond {
 
 class Routes {
@@ -39,9 +37,6 @@ private:
     Service &svc_;
     Voice *voice_;
     Replay replay_;
-    std::mutex strangers_mu_;
-    Bucket guesses_{10, 10000}; /* goes at the passphrase */
-    Bucket strangers_{20, 100}; /* joins, which anyone may send: checking a chain costs signatures */
 };
 
 } // namespace pond

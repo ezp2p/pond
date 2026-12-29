@@ -103,7 +103,10 @@ Outcome Service::store_picture(const std::string &bytes, std::string &hash)
         return "";
     }
     mkdir(pictures_dir_.c_str(), 0755);
-    std::string part = path + ".part" + std::to_string(now_ms());
+    unsigned char r[8]; /* other pondds may be writing the same picture into the same folder */
+    if (!random_bytes(r, sizeof r))
+        return "the Pond could not keep it";
+    std::string part = path + ".part" + hex(r, sizeof r);
     FILE *f = fopen(part.c_str(), "wb");
     bool ok = f && fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
     if (f)
@@ -118,7 +121,8 @@ Outcome Service::store_picture(const std::string &bytes, std::string &hash)
 
 Task<Answer> Service::picture_put(std::string member, std::string bytes)
 {
-    if (!chunk_limit_.take(member, now_ms()))
+    const bool may_move = co_await chunk_limit(member);
+    if (!may_move)
         co_return fail(429, "slow_down");
     if (bytes.size() > PICTURE_MAX)
         co_return Answer{413, "{\"error\":\"too_large\",\"max\":" + std::to_string(PICTURE_MAX) + "}"};
@@ -147,7 +151,8 @@ Task<Answer> Service::picture_get(std::string member, std::string hash)
 {
     if (!picture_hash_ok(hash))
         co_return fail(404, "no_picture");
-    if (!chunk_limit_.take(member, now_ms()))
+    const bool may_move = co_await chunk_limit(member);
+    if (!may_move)
         co_return fail(429, "slow_down");
     try {
         bool shown = co_await picture_shown(hash);

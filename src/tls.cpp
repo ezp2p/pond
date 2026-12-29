@@ -8,6 +8,10 @@
 
 #include <cstdio>
 #include <filesystem>
+
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #include <sys/stat.h>
 
 namespace pond {
@@ -39,6 +43,23 @@ static bool write_private(const std::string &path, BIO *pem)
 bool ensure_certificate(const std::string &dir, std::string &err)
 {
     namespace fs = std::filesystem;
+    /* one at a time: pondds sharing a data folder may start together */
+    struct Lock {
+        int fd;
+        explicit Lock(const std::string &path) : fd(open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600))
+        {
+            if (fd >= 0)
+                flock(fd, LOCK_EX);
+        }
+        ~Lock()
+        {
+            if (fd >= 0)
+                close(fd);
+        }
+    };
+    std::error_code made;
+    fs::create_directories(dir, made);
+    const Lock lock(dir + "/cert.lock");
     std::string cert = dir + "/cert.pem", key = dir + "/key.pem";
     bool have_cert = fs::exists(cert), have_key = fs::exists(key);
     if (have_cert && have_key)

@@ -521,6 +521,71 @@ int main()
         CHECK(pond.ctl("voice remove " + id, &out) == 0);
     }
 
+    /* ---- several pondds serving the Pond (docs/scaling.md): voice on voice servers, the same seen through each ---- */
+    TestRedis redis;
+    if (redis.start(db.dir)) {
+        const std::string dir = db.dir + "/voice-server-2", conf = db.dir + "/voice-server-2.yaml";
+        const unsigned chat = free_port(), udp = free_port();
+        std::filesystem::create_directory(dir);
+        {
+            std::ofstream f(conf);
+            f << "voice_only: true\nlisten: 127.0.0.1\naddress: 127.0.0.1\nports:\n  chat: " << chat << "\n  voice: " << udp
+              << "\ndata_dir: " << dir << "\n";
+        }
+        std::string link;
+        CHECK(run(std::string(POND_BIN_DIR) + "/pondd -c " + conf + " --voice-link", &link) == 0);
+        link.erase(link.find_last_not_of("\r\n") + 1);
+        pid_t server = spawn({std::string(POND_BIN_DIR) + "/pondd", "-c", conf}, db.dir + "/voice-server-2.log");
+        CHECK(server > 0 && until([&] { return port_open(chat); }, 20000));
+        pond.down();
+        pond.extra += redis.yaml();
+        pond.write_conf("127.0.0.1", "");
+        CHECK(pond.up());
+        PondProc other(db);
+        other.twin(pond);
+        CHECK(other.up());
+        CHECK(pond.ctl("voice add '" + link + "'", &out) == 0);
+        CHECK(pond.ctl("channel create wide --voice", &out) == 0);
+        const int64_t wide = std::stoll(pond.channel("wide"));
+        const std::string at = "\"channel\":" + std::to_string(wide);
+        CHECK(until([&] { /* both have heard of the voice server */
+            return has(pond.call(&ann.id, "GET", "/pond/v1/info").body, "\"location\"") &&
+                   has(other.call(&ann.id, "GET", "/pond/v1/info").body, "\"location\"");
+        }, 20000));
+        cursor = num_of(pond.call(&ann.id, "GET", "/pond/v1/info").body, "cursor");
+        int64_t cat_cursor = cursor;
+        CHECK(until([&] { return ann.join(pond, wide).status == 200; }, 20000));
+        CHECK(cat.join(other, wide).status == 200);
+        CHECK(ann.up() && cat.up());
+        ann.forget();
+        cat.forget();
+        CHECK(until([&] {
+            ann.say("twin-ann");
+            return !cat.from(ann.slot).empty();
+        }));
+        CHECK(until([&] {
+            return count(pond.call(&ann.id, "GET", "/pond/v1/info").body, at + ",\"member\"") == 2 &&
+                   count(other.call(&ann.id, "GET", "/pond/v1/info").body, at + ",\"member\"") == 2;
+        }, 10000));
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        const std::string joins = events(other, ann.id, cursor);
+        CHECK(count(joins, "\"data\":{" + at + ",\"member\":\"" + cat.id.id) <= 2); /* joined, and once more if connecting changed it */
+        /* what was joined through one is changed and left through the other */
+        CHECK(other.call(&ann.id, "POST", "/pond/v1/voice/" + ann.session + "/state", "{\"muted\":true}").status == 204);
+        CHECK(event_with(pond, cat.id, cat_cursor, "\"muted\":true"));
+        CHECK(pond.call(&cat.id, "POST", "/pond/v1/voice/" + cat.session + "/leave").status == 204);
+        std::string seen;
+        const std::string left = "\"kind\":\"voice_left\",\"data\":{" + at + ",\"member\":\"" + cat.id.id;
+        CHECK(event_with(other, ann.id, cursor, left, &seen));
+        std::this_thread::sleep_for(std::chrono::seconds(4));
+        seen += events(other, ann.id, cursor);
+        CHECK(count(seen, left) == 1); /* told once, however many pondds are asking */
+        other.down();
+        stop(server);
+    } else {
+        printf("voice_test: no valkey-server or redis-server, so not with several pondds\n");
+    }
+
     /* ---- pondd stops at once, connections and all ---- */
     {
         auto t0 = std::chrono::steady_clock::now();

@@ -1,0 +1,82 @@
+# A voice server for a Pond on Kubernetes: a pondd that carries voice and nothing else. One pod for each voice server: its
+# rooms are in its memory, so it is never autoscaled. For more, copy this with other names and another address.
+#
+#   1. Set `address` below to how members and the Pond reach the Service (the same address for TCP and UDP).
+#   2. kubectl apply -f voice-server.yaml
+#   3. kubectl exec deploy/pond-voice -- pondd -c /etc/pond/voice.yaml --voice-link
+#      kubectl exec deploy/pond -- pondctl voice add 'voice://...'
+
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pond-voice
+data:
+  voice.yaml: |
+    voice_only: true
+    listen: 0.0.0.0
+    address: voice.example.org
+    ports:
+      chat: 443
+      voice: 443
+    data_dir: /data/data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pond-voice-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pond-voice
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: { app: pond-voice }
+  template:
+    metadata:
+      labels: { app: pond-voice }
+    spec:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
+      containers:
+        - name: voice
+          image: ghcr.io/ezp2p/pond:dev
+          imagePullPolicy: Always
+          command: [pondd, -c, /etc/pond/voice.yaml]
+          ports:
+            - { containerPort: 443, protocol: TCP }
+            - { containerPort: 443, protocol: UDP }
+          readinessProbe:
+            tcpSocket: { port: 443 }
+          volumeMounts:
+            - { name: config, mountPath: /etc/pond }
+            - { name: data, mountPath: /data }
+      volumes:
+        - name: config
+          configMap: { name: pond-voice }
+        - name: data
+          persistentVolumeClaim: { claimName: pond-voice-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pond-voice
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local   # members' real addresses, which voice connects back to
+  selector: { app: pond-voice }
+  ports:
+    - { name: chat, port: 443, targetPort: 443, protocol: TCP }
+    - { name: voice, port: 443, targetPort: 443, protocol: UDP }
