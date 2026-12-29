@@ -78,9 +78,38 @@ int64_t channel_in(const std::string &room) { return strtoll(room.c_str(), nullp
 struct Remote {
     std::string address, secret, location;
     drogon::HttpClientPtr client; /* kept: one connection, not one for every question */
-    bool reachable = false, asking = false;
+    bool reachable = false, logged = false;
     std::map<std::string, Person> here; /* by member, as it last said */
 };
+
+/* Kept in `shared` (shared.h), so that every pondd of the Pond knows: what each voice server last said, and who joined where */
+constexpr int64_t UP_MS = 15 * 1000, ASK_MS = 6 * 1000, JOINED_MS = 24LL * 3600 * 1000, PICKED_MS = 10 * 1000;
+
+std::string here_json(const std::map<std::string, Person> &here)
+{
+    std::string out;
+    for (const auto &[member, p] : here)
+        out += (out.empty() ? "" : ",") + json_of(p);
+    return "{\"here\":[" + out + "]}";
+}
+
+std::map<std::string, Person> people(const Json::Value &said)
+{
+    std::map<std::string, Person> out;
+    for (const Json::Value &p : said["here"]) {
+        Person who{p["channel"].asInt64(), p["member"].asString(), p["slot"].asInt(), p["muted"].asBool(),
+                   p["deafened"].asBool(), p["camera"].asBool(), p["screen"].asBool(), p["server_muted"].asBool(),
+                   p["speak"].asBool(), p["video"].asBool()};
+        out.emplace(who.member, who);
+    }
+    return out;
+}
+
+std::map<std::string, Person> people(const std::string &kept)
+{
+    Json::Value v;
+    return !kept.empty() && parse_object(kept, v) ? people(v) : std::map<std::string, Person>();
+}
 
 } // namespace
 
@@ -95,8 +124,6 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
     std::deque<std::pair<std::string, std::string>> pending;
     bool sending = false, checking = false, loading = false, stopped = false;
     std::map<std::string, Remote> remotes;            /* by id */
-    std::map<std::string, std::string> joined_on;     /* member -> the server they last joined on */
-    std::map<std::string, std::string> disconnected_by; /* member -> the moderator, until the server says they left */
     trantor::TimerId timer{};
     unsigned ticks = 0;
 #ifdef POND_HAVE_VOICE
@@ -234,76 +261,98 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
         co_return out;
     }
 
-    /* what `id` said of who is there (nullopt: nothing, so as far as we can say nobody is), and members told what changed */
-    void take(const std::string &id, const std::optional<Json::Value> &said)
+    /* what `id` said of who is there (nullopt: nothing, so as far as we can say nobody is), and members told what changed.
+     * Swapping what is kept for what was said tells each change to one pondd only. */
+    Task<> take(std::string id, std::optional<Json::Value> said)
     {
         std::map<std::string, Person> now;
-        if (said)
-            for (const Json::Value &p : (*said)["here"]) {
-                Person who{p["channel"].asInt64(), p["member"].asString(), p["slot"].asInt(), p["muted"].asBool(),
-                           p["deafened"].asBool(), p["camera"].asBool(), p["screen"].asBool(), p["server_muted"].asBool(),
-                           p["speak"].asBool(), p["video"].asBool()};
-                now.emplace(who.member, who);
-            }
-        std::vector<std::pair<std::string, std::string>> events;
+        if (said) {
+            now = people(*said);
+            co_await svc.shared().put("voice:up:" + id, "1", UP_MS);
+        } else {
+            co_await svc.shared().getdel("voice:up:" + id);
+        }
+        const std::string before = co_await svc.shared().swap("voice:at:" + id, here_json(now));
         std::string location;
         bool moved_house = false;
         {
             std::lock_guard<std::mutex> g(mu);
             auto it = remotes.find(id);
             if (it == remotes.end())
-                return;
+                co_return;
             Remote &r = it->second;
-            r.asking = false;
-            if (r.reachable != said.has_value()) {
+            if (r.logged != said.has_value()) {
                 if (said)
                     LOG_INFO << "voice server " << r.address << " answers";
                 else
                     LOG_WARN << "voice server " << r.address << " doesn't answer";
             }
-            r.reachable = said.has_value();
+            r.logged = r.reachable = said.has_value();
             if (said) {
                 location = (*said)["location"].asString();
                 if (voicewire::location_ok(location) && location != r.location)
                     r.location = location, moved_house = true;
             }
-            for (const auto &[member, was] : r.here) {
-                auto still = now.find(member);
-                if (still != now.end() && still->second.channel == was.channel)
-                    continue;
-                auto by = disconnected_by.find(member);
-                events.emplace_back("voice_left", left_json(was, by == disconnected_by.end() ? "" : by->second));
-                if (by != disconnected_by.end())
-                    disconnected_by.erase(by);
-            }
-            for (const auto &[member, p] : now) {
-                auto was = r.here.find(member);
-                if (was == r.here.end() || !(was->second == p))
-                    events.emplace_back("voice", json_of(p));
-            }
-            r.here = std::move(now);
+            r.here = now;
         }
-        for (auto &[kind, data] : events)
-            announce(kind, data);
+        for (const auto &[member, was] : people(before)) {
+            auto still = now.find(member);
+            if (still != now.end() && still->second.channel == was.channel)
+                continue;
+            const std::string by = co_await svc.shared().getdel("voice:by:" + member);
+            announce("voice_left", left_json(was, by));
+        }
+        const std::map<std::string, Person> had = people(before);
+        for (const auto &[member, p] : now) {
+            auto was = had.find(member);
+            if (was == had.end() || !(was->second == p))
+                announce("voice", json_of(p));
+        }
         if (moved_house)
-            drogon::async_run([self = shared_from_this(), id, location]() -> Task<> { co_await self->svc.voice_server_location(id, location); });
+            co_await svc.voice_server_location(id, location);
     }
 
     Task<> poll(std::string id)
     {
+        /* one question of a server at a time, across the Pond: an older answer must not come after a newer one */
+        const bool mine = co_await svc.shared().claim("voice:ask:" + id, "1", ASK_MS);
+        if (!mine)
+            co_return;
         std::string silenced;
         {
             std::lock_guard<std::mutex> g(mu);
             auto it = remotes.find(id);
-            if (it == remotes.end() || it->second.asking)
-                co_return;
-            it->second.asking = true;
-            for (const auto &[member, p] : it->second.here)
-                if (svc.muted_until(member) >= 0)
-                    silenced += (silenced.empty() ? "" : ",") + jstr(member);
+            if (it != remotes.end())
+                for (const auto &[member, p] : it->second.here)
+                    if (svc.muted_until(member) >= 0)
+                        silenced += (silenced.empty() ? "" : ",") + jstr(member);
         }
         std::optional<Json::Value> said = co_await ask(id, "\"op\":\"who\",\"silenced\":[" + silenced + "]");
-        take(id, said);
+        co_await take(id, said);
+        co_await svc.shared().getdel("voice:ask:" + id);
+    }
+
+    /* what other pondds have heard from the voice servers */
+    Task<> refresh()
+    {
+        if (!svc.shared().distributed())
+            co_return;
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> g(mu);
+            for (const auto &[id, r] : remotes)
+                ids.push_back(id);
+        }
+        for (const std::string &id : ids) {
+            const std::string up = co_await svc.shared().get("voice:up:" + id);
+            const std::string kept = co_await svc.shared().get("voice:at:" + id);
+            std::lock_guard<std::mutex> g(mu);
+            auto it = remotes.find(id);
+            if (it == remotes.end())
+                continue;
+            it->second.reachable = !up.empty();
+            it->second.here = people(kept);
+        }
     }
 
     /* the voice servers as the database has them: pondctl adds and removes them */
@@ -317,7 +366,7 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
         }
         try {
             const std::vector<VoiceServer> rows = co_await svc.voice_servers();
-            std::vector<std::pair<std::string, std::string>> gone;
+            std::vector<std::string> gone;
             {
                 std::lock_guard<std::mutex> g(mu);
                 std::map<std::string, Remote> next;
@@ -328,19 +377,21 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
                     if (!r.client || r.address != v.address)
                         r.client = drogon::HttpClient::newHttpClient("https://" + v.address, loop, false, false);
                     r.address = v.address, r.secret = v.secret;
-                    if (old == remotes.end())
+                    if (old == remotes.end() || !v.location.empty())
                         r.location = v.location;
                     next.emplace(v.id, std::move(r));
                 }
                 for (const auto &[id, r] : remotes)
                     if (!next.count(id))
-                        for (const auto &[member, p] : r.here)
-                            gone.emplace_back("voice_left", left_json(p, ""));
+                        gone.push_back(id);
                 remotes = std::move(next);
                 svc.voice_on = own() || !remotes.empty();
             }
-            for (auto &[kind, data] : gone)
-                announce(kind, data);
+            for (const std::string &id : gone) {
+                const std::string kept = co_await svc.shared().getdel("voice:at:" + id);
+                for (const auto &[member, p] : people(kept))
+                    announce("voice_left", left_json(p, ""));
+            }
         } catch (const std::exception &e) {
             LOG_ERROR << "voice: " << e.what();
         }
@@ -350,27 +401,41 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
 
     void tick()
     {
-        std::vector<std::string> ids;
-        bool anyone = false;
         {
             std::lock_guard<std::mutex> g(mu);
             if (stopped)
                 return;
+        }
+        auto self = shared_from_this();
+        const unsigned n = ticks++;
+        drogon::async_run([self, n]() -> Task<> { co_await self->round(n); });
+    }
+
+    /* Every pondd keeps up with what is heard; whichever claims the round asks the servers. */
+    Task<> round(unsigned n)
+    {
+        if (n % 5 == 0)
+            co_await load();
+        co_await refresh();
+        const bool mine = co_await svc.shared().claim("job:voice", "1", 900);
+        if (!mine)
+            co_return;
+        std::vector<std::string> ids;
+        bool anyone = false;
+        {
+            std::lock_guard<std::mutex> g(mu);
             for (const auto &[id, r] : remotes) {
                 /* an empty or silent one is asked less often */
-                if (!r.here.empty() || ticks % 3 == 0)
+                if (!r.here.empty() || n % 3 == 0)
                     ids.push_back(id);
                 anyone = anyone || !r.here.empty();
             }
         }
         auto self = shared_from_this();
-        if (ticks % 5 == 0)
-            drogon::async_run([self]() -> Task<> { co_await self->load(); });
         for (const std::string &id : ids)
             drogon::async_run([self, id]() -> Task<> { co_await self->poll(id); });
-        if (anyone && ticks % 3 == 0) /* the Pond's own are checked as often by its own clock */
-            drogon::async_run([self]() -> Task<> { co_await self->check(); });
-        ticks++;
+        if (anyone && n % 3 == 0) /* the Pond's own are checked as often by its own clock */
+            co_await check();
     }
 
     /* ---- wherever they are ---- */
@@ -391,18 +456,42 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
     }
 
     /* the server `member` is on: where they are said to be, else where they last joined */
-    std::string server_of(const std::string &member)
+    Task<std::string> server_of(std::string member)
     {
 #ifdef POND_HAVE_VOICE
         if (sfu && !sfu->room_of(member).empty())
-            return OWN;
+            co_return OWN;
 #endif
+        co_await refresh();
+        {
+            std::lock_guard<std::mutex> g(mu);
+            for (const auto &[id, r] : remotes)
+                if (r.here.count(member))
+                    co_return id;
+        }
+        std::string joined = co_await svc.shared().get("voice:on:" + member);
+        co_return joined;
+    }
+
+    /* Two joining an empty channel through two pondds must get the same server: the first one's choice stands a while, long
+     * enough for the server to say who is there. */
+    Task<std::string> agreed(int64_t channel, std::string choice, std::string picked)
+    {
+        if (!svc.shared().distributed() || picked.empty())
+            co_return picked;
+        for (const auto &[id, p] : everyone())
+            if (p.channel == channel && id == picked)
+                co_return picked;
+        const std::string key = "voice:channel:" + std::to_string(channel);
+        const bool first = co_await svc.shared().claim(key, picked, PICKED_MS);
+        if (first)
+            co_return picked;
+        const std::string other = co_await svc.shared().get(key);
         std::lock_guard<std::mutex> g(mu);
-        for (const auto &[id, r] : remotes)
-            if (r.here.count(member))
-                return id;
-        auto it = joined_on.find(member);
-        return it == joined_on.end() ? "" : it->second;
+        auto it = remotes.find(other);
+        if (it != remotes.end() && it->second.reachable && voicewire::matches(choice, other, it->second.location))
+            co_return other;
+        co_return picked;
     }
 
     /* Members removed, banned or gone, channels deleted, and channels a member may no longer see (docs/design.md, "Roles for
@@ -501,7 +590,8 @@ struct Voice::Impl : std::enable_shared_from_this<Voice::Impl> {
 Voice::Voice(Service &svc, VoiceSettings settings, trantor::EventLoop *loop) : impl_(std::make_shared<Impl>(svc, std::move(settings), loop))
 {
 #ifdef POND_HAVE_VOICE
-    impl_->open();
+    if (impl_->set.own)
+        impl_->open();
 #endif
 }
 
@@ -522,7 +612,8 @@ bool Voice::built()
 void Voice::start()
 {
 #ifdef POND_HAVE_VOICE
-    impl_->sfu->start();
+    if (impl_->sfu)
+        impl_->sfu->start();
 #endif
     impl_->svc.voice_on = impl_->own();
     if (!impl_->loop)
@@ -549,7 +640,8 @@ void Voice::stop()
     if (!was && impl_->loop && impl_->timer)
         impl_->loop->invalidateTimer(impl_->timer);
 #ifdef POND_HAVE_VOICE
-    impl_->sfu->stop();
+    if (impl_->sfu)
+        impl_->sfu->stop();
 #endif
 }
 
@@ -561,10 +653,11 @@ Task<Answer> Voice::join(std::string member, int64_t channel, std::string sdp, i
         co_return fail(404, "no_channel");
     const int64_t rights = co_await impl->svc.permissions_in(member, channel);
     const std::string choice = co_await impl->svc.voice_choice(channel);
-    const std::string server = impl->pick(channel, choice);
+    co_await impl->refresh();
+    const std::string server = co_await impl->agreed(channel, choice, impl->pick(channel, choice));
     if (server.empty())
         co_return fail(409, "no_voice_server");
-    const std::string before = impl->server_of(member);
+    const std::string before = co_await impl->server_of(member);
     if (before != server)
         co_await impl->let_go(member, before);
     if (server == OWN) {
@@ -580,10 +673,8 @@ Task<Answer> Voice::join(std::string member, int64_t channel, std::string sdp, i
                     },
                     {}};
         Answer a = co_await off;
-        if (a.status == 200) {
-            std::lock_guard<std::mutex> g(impl->mu);
-            impl->joined_on[member] = server;
-        }
+        if (a.status == 200)
+            co_await impl->svc.shared().put("voice:on:" + member, server, JOINED_MS);
         co_return a;
 #endif
     }
@@ -595,10 +686,7 @@ Task<Answer> Voice::join(std::string member, int64_t channel, std::string sdp, i
     const int status = (*said)["status"].asInt();
     if (status != 200)
         co_return fail(status ? status : 500, (*said)["error"].asString().c_str());
-    {
-        std::lock_guard<std::mutex> g(impl->mu);
-        impl->joined_on[member] = server;
-    }
+    co_await impl->svc.shared().put("voice:on:" + member, server, JOINED_MS);
     co_return Answer{200, "{\"session\":" + jstr((*said)["session"].asString()) + ",\"sdp\":" + jstr((*said)["sdp"].asString()) +
                               ",\"udp\":" + std::to_string((*said)["udp"].asInt()) + ",\"slot\":" + std::to_string((*said)["slot"].asInt()) + "}"};
 }
@@ -624,7 +712,7 @@ Task<Answer> Voice::state(std::string member, std::string session, std::optional
                           std::optional<bool> camera, std::optional<bool> screen)
 {
 #ifdef POND_HAVE_VOICE
-    if (impl_->sfu->state(member, session, muted, deafened, camera, screen))
+    if (impl_->sfu && impl_->sfu->state(member, session, muted, deafened, camera, screen))
         co_return Answer{204, ""};
 #endif
     std::string fields = whose("state", member, session);
@@ -636,31 +724,40 @@ Task<Answer> Voice::state(std::string member, std::string session, std::optional
     flag("deafened", deafened);
     flag("camera", camera);
     flag("screen", screen);
-    Answer a = co_await remote(impl_, impl_->server_of(member), fields);
+    const std::string on = co_await impl_->server_of(member);
+    Answer a = co_await remote(impl_, on, fields);
     co_return a;
 }
 
 Task<Answer> Voice::watch(std::string member, std::string session, std::map<int, std::string> tracks)
 {
 #ifdef POND_HAVE_VOICE
-    if (impl_->sfu->watch(member, session, tracks))
+    if (impl_->sfu && impl_->sfu->watch(member, session, tracks))
         co_return Answer{204, ""};
 #endif
     std::string list;
     for (const auto &[n, who] : tracks)
         list += (list.empty() ? "" : ",") + ("\"v" + std::to_string(n) + "\":" + jstr(who));
-    Answer a = co_await remote(impl_, impl_->server_of(member), whose("watch", member, session) + ",\"tracks\":{" + list + "}");
+    const std::string on = co_await impl_->server_of(member);
+    Answer a = co_await remote(impl_, on, whose("watch", member, session) + ",\"tracks\":{" + list + "}");
     co_return a;
 }
 
 Task<Answer> Voice::leave(std::string member, std::string session)
 {
 #ifdef POND_HAVE_VOICE
-    if (impl_->sfu->leave(member, session))
+    if (impl_->sfu && impl_->sfu->leave(member, session))
         co_return Answer{204, ""};
 #endif
-    Answer a = co_await remote(impl_, impl_->server_of(member), whose("leave", member, session));
+    const std::string on = co_await impl_->server_of(member);
+    Answer a = co_await remote(impl_, on, whose("leave", member, session));
     co_return a;
+}
+
+Task<> Voice::refresh()
+{
+    auto impl = impl_;
+    co_await impl->refresh();
 }
 
 int64_t Voice::channel_of(const std::string &member)
@@ -669,7 +766,7 @@ int64_t Voice::channel_of(const std::string &member)
         if (p.member == member)
             return p.channel;
 #ifdef POND_HAVE_VOICE
-    return channel_in(impl_->sfu->room_of(member)); /* one still connecting */
+    return impl_->sfu ? channel_in(impl_->sfu->room_of(member)) : 0; /* one still connecting */
 #else
     return 0;
 #endif
@@ -678,7 +775,7 @@ int64_t Voice::channel_of(const std::string &member)
 Task<Answer> Voice::moderate(std::string by, std::string target, std::optional<bool> muted)
 {
     auto impl = impl_;
-    const std::string server = impl->server_of(target);
+    const std::string server = co_await impl->server_of(target);
     const int64_t where = channel_of(target);
     bool done = false;
     if (server == OWN) {
@@ -686,10 +783,8 @@ Task<Answer> Voice::moderate(std::string by, std::string target, std::optional<b
         done = muted ? impl->sfu->mute(target, *muted) : impl->sfu->disconnect(target, by);
 #endif
     } else if (!server.empty()) {
-        if (!muted) {
-            std::lock_guard<std::mutex> g(impl->mu);
-            impl->disconnected_by[target] = by;
-        }
+        if (!muted)
+            co_await impl->svc.shared().put("voice:by:" + target, by, JOINED_MS);
         const std::optional<Json::Value> said = co_await impl->ask(
             server, muted ? "\"op\":\"mute\",\"member\":" + jstr(target) + ",\"muted\":" + (*muted ? "true" : "false")
                           : "\"op\":\"disconnect\",\"member\":" + jstr(target));

@@ -8,6 +8,7 @@
 #include "locked.h"
 #include "pond.h"
 #include "routes.h"
+#include "shared.h"
 #include "tls.h"
 #include "voice.h"
 #include "voiceserver.h"
@@ -75,8 +76,14 @@ int main(int argc, char **argv)
         fprintf(stderr, "pondd: %s\n", err.c_str());
         return 1;
     }
+    /* with `redis`, this is one of several pondds (docs/scaling.md): don't begin without it */
+    std::string redis_ip;
+    if (!cfg.redis.host.empty() && !check_redis(cfg.redis, 30, redis_ip, err)) {
+        fprintf(stderr, "pondd: %s\n", err.c_str());
+        return 1;
+    }
     DbPtr db = connect_db(cfg.db);
-    if (!migrate(db, err)) {
+    if (!migrate(db, cfg.db, err)) {
         fprintf(stderr, "pondd: %s\n", err.c_str());
         return 1;
     }
@@ -97,6 +104,8 @@ int main(int argc, char **argv)
         if (!ensure_unlock_key(cfg.data_dir, k, why))
             LOG_ERROR << "pond.key has no unlock key: " << why;
         svc = std::make_unique<Service>(db, std::move(k), cfg.data_dir, app().getLoop());
+        if (!redis_ip.empty())
+            svc->share(redis_shared(cfg.redis, redis_ip, svc->key().id));
         svc->wait_ms = cfg.events_wait_ms;
         svc->link_address = link_address(cfg); /* what the invites made from the app say */
         svc->shop_settings.stripe_api = cfg.stripe_api;
@@ -108,8 +117,9 @@ int main(int argc, char **argv)
             vs.bind = cfg.listen.size() > 1 || cfg.listen[0] == "0.0.0.0" || cfg.listen[0] == "::" ? "" : cfg.listen[0];
             vs.max_in_channel = cfg.voice.max_in_channel;
             vs.location = cfg.voice.location;
+            vs.own = cfg.voice.own;
             voice = std::make_unique<Voice>(*svc, vs, app().getLoop());
-            svc->voice_on = Voice::built(); /* or once it is seen to have voice servers */
+            svc->voice_on = vs.own && Voice::built(); /* or once it is seen to have voice servers */
             svc->voice_servers_now = [v = voice.get()] { return v->servers_json(); };
             svc->voice_now = [v = voice.get()](const std::set<int64_t> &hidden) { return v->now_json(hidden); };
         }
@@ -135,7 +145,11 @@ int main(int argc, char **argv)
         });
         if (voice) {
             voice->start();
-            if (Voice::built())
+            if (!cfg.voice.own)
+                LOG_INFO << "voice is carried by voice servers only (`pondctl voice add`)";
+            else if (!redis_ip.empty())
+                LOG_WARN << "voice.own with redis: the Pond's own voice lives in one pondd, so run only one";
+            if (cfg.voice.own && Voice::built())
                 LOG_INFO << "voice port: " << cfg.voice_port << " (UDP, voice and video)";
         }
         routes = made.get();

@@ -90,7 +90,6 @@ Task<Answer> Service::join_start(std::string body)
     try {
         Result r = co_await db_->execSqlCoro("SELECT name, value FROM settings WHERE name = 'join' OR name LIKE 'join\\_code:%' ORDER BY name DESC");
         Attempt a;
-        a.expires = now + ATTEMPT_MS;
         std::string shares;
         /* names sort the codes before the passphrase, so the code meant is offered even when there is much else */
         for (size_t i = 0; i < r.size() && a.offers.size() < OFFERS; i++) {
@@ -126,12 +125,11 @@ Task<Answer> Service::join_start(std::string body)
         if (a.offers.empty() || !random_bytes(id, sizeof id))
             co_return nothing();
         const std::string s = hex(id, sizeof id);
-        {
-            std::lock_guard<std::mutex> g(attempts_mu_);
-            for (auto it = attempts_.begin(); it != attempts_.end();)
-                it = it->second.expires < now ? attempts_.erase(it) : std::next(it);
-            attempts_[s] = std::move(a);
-        }
+        std::string kept;
+        for (const Offer &o : a.offers)
+            kept += (kept.empty() ? "" : ",") + ("{\"name\":" + jstr(o.name) + ",\"ca\":\"" + hex(o.ca, sizeof o.ca) + "\",\"cb\":\"" +
+                                                 hex(o.cb, sizeof o.cb) + "\",\"ke\":\"" + hex(o.ke, sizeof o.ke) + "\"}");
+        co_await shared_->put("join:" + s, "{\"offers\":[" + kept + "]}", ATTEMPT_MS);
         co_return Answer{200, "{\"s\":\"" + s + "\",\"offers\":[" + shares + "]}"};
     } catch (const DrogonDbException &e) {
         LOG_ERROR << "database: " << e.base().what();
@@ -146,16 +144,18 @@ Task<Answer> Service::join_finish(std::string body)
     if (!parse_object(body, json) || !get_string(json, "s", s) || !json["proofs"].isArray())
         co_return nothing();
     Attempt a;
-    {
-        std::lock_guard<std::mutex> g(attempts_mu_);
-        auto it = attempts_.find(s);
-        if (it == attempts_.end())
-            co_return nothing();
-        a = std::move(it->second);
-        attempts_.erase(it); /* one go each, right or wrong */
-    }
-    if (a.expires < now_ms())
+    const std::string kept = co_await shared_->getdel("join:" + s); /* one go each, right or wrong */
+    Json::Value was;
+    if (kept.empty() || !parse_object(kept, was))
         co_return nothing();
+    for (const Json::Value &v : was["offers"]) {
+        Offer o;
+        o.name = v["name"].asString();
+        if (!unhex(v["ca"].asString(), o.ca, sizeof o.ca) || !unhex(v["cb"].asString(), o.cb, sizeof o.cb) ||
+            !unhex(v["ke"].asString(), o.ke, sizeof o.ke))
+            co_return nothing();
+        a.offers.push_back(o);
+    }
     const Json::Value &proofs = json["proofs"];
     for (size_t i = 0; i < a.offers.size() && i < proofs.size(); i++) {
         const Offer &o = a.offers[i];

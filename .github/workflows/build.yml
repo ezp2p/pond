@@ -29,9 +29,10 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          # mariadb-server: each test starts a throwaway MariaDB of its own (tests/harness.h)
+          # mariadb-server: each test starts a throwaway MariaDB of its own (tests/harness.h). valkey-server: the tests of
+          # several pondds serving one Pond (scale, and part of voice)
           sudo apt-get install -y --no-install-recommends cmake ninja-build libssl-dev libmariadb-dev libhiredis-dev \
-            libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev libqrencode-dev mariadb-server
+            libjsoncpp-dev libyaml-cpp-dev uuid-dev zlib1g-dev libqrencode-dev mariadb-server valkey-server
 
       - name: Build
         run: |

@@ -122,7 +122,10 @@ static bool voice(const YAML::Node &n, VoiceConfig &v, unsigned &old_port, std::
     for (auto it : n) {
         std::string k = it.first.as<std::string>();
         const YAML::Node &x = it.second;
-        bool ok = k == "port"             ? number(x, "voice.port", 1, 65535, old_port, err)
+        bool ok = k == "own"              ? (x.IsScalar() && (x.Scalar() == "true" || x.Scalar() == "false")
+                                                ? (v.own = x.Scalar() == "true", v.own_given = true)
+                                                : (err = "voice.own is true or false" + where(x), false))
+                  : k == "port"           ? number(x, "voice.port", 1, 65535, old_port, err)
                   : k == "max_in_channel" ? number(x, "voice.max_in_channel", 0, 65535, v.max_in_channel, err)
                   : k == "location"       ? scalar(x, "voice.location", v.location, err) &&
                                                 (voicewire::location_ok(v.location) ||
@@ -130,6 +133,32 @@ static bool voice(const YAML::Node &n, VoiceConfig &v, unsigned &old_port, std::
                                           : (err = "unknown setting voice." + k, false);
         if (!ok)
             return false;
+    }
+    return true;
+}
+
+/* redis: {host, port, username, password, database} */
+static bool redis(const YAML::Node &n, RedisConfig &r, std::string &err)
+{
+    if (!n.IsMap()) {
+        err = "redis must be a map: host, port, username, password, database" + where(n);
+        return false;
+    }
+    for (auto it : n) {
+        const std::string k = it.first.as<std::string>();
+        const YAML::Node &x = it.second;
+        bool ok = k == "host"       ? scalar(x, "redis.host", r.host, err)
+                  : k == "port"     ? number(x, "redis.port", 1, 65535, r.port, err)
+                  : k == "username" ? scalar(x, "redis.username", r.username, err)
+                  : k == "password" ? scalar(x, "redis.password", r.password, err)
+                  : k == "database" ? number(x, "redis.database", 0, 1023, r.database, err)
+                                    : (err = "unknown setting redis." + k, false);
+        if (!ok)
+            return false;
+    }
+    if (r.host.empty()) {
+        err = "redis.host is required";
+        return false;
     }
     return true;
 }
@@ -209,6 +238,7 @@ bool load_config(const std::string &path, Config &out, std::string &err)
              : k == "voice_only"     ? (v.IsScalar() && (v.Scalar() == "true" || v.Scalar() == "false")
                                             ? (out.voice_only = v.Scalar() == "true", true)
                                             : (err = "voice_only is true or false", false))
+             : k == "redis"          ? redis(v, out.redis, err)
              : k == "shop"           ? shop(v, out.stripe_api, err)
                                      : (err = "unknown setting " + k, false);
     }
@@ -231,6 +261,8 @@ bool load_config(const std::string &path, Config &out, std::string &err)
         unsigned v = voice_new ? voice_new : voice_old;
         out.voice_port = v ? v : out.chat_port;
     }
+    if (ok && !out.redis.host.empty() && !out.voice.own_given && !out.voice_only)
+        out.voice.own = false;
     if (ok && out.data_dir.empty()) {
         err = "data_dir is required";
         ok = false;

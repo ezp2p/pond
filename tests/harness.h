@@ -235,6 +235,31 @@ inline std::string str_of(const std::string &json, const char *key)
     return v.isMember(key) && v[key].isString() ? v[key].asString() : "";
 }
 
+/* ---- Redis, for a Pond of several pondds ---- */
+
+/* A valkey-server (or redis-server) of the test's own, keeping nothing. */
+struct TestRedis {
+    unsigned port = 0;
+    pid_t pid = 0;
+
+    /* false if there is neither on the PATH */
+    bool start(const std::string &dir)
+    {
+        std::string bin;
+        for (const char *b : {"valkey-server", "redis-server"})
+            if (bin.empty() && run(std::string("command -v ") + b) == 0)
+                bin = b;
+        if (bin.empty())
+            return false;
+        port = free_port();
+        pid = spawn({bin, "--port", std::to_string(port), "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--dir", dir},
+                    dir + "/redis.log");
+        return pid > 0 && until([&] { return port_open(port); }, 20000);
+    }
+    std::string yaml() const { return "redis:\n  host: 127.0.0.1\n  port: " + std::to_string(port) + "\n"; }
+    ~TestRedis() { stop(pid); }
+};
+
 /* ---- a member's identity ---- */
 
 struct KeyPair {
@@ -422,11 +447,25 @@ struct PondProc {
     /* Start pondd and wait until it answers. */
     bool up()
     {
-        pid = spawn({std::string(POND_BIN_DIR) + "/pondd", "-c", conf}, db.dir + "/pondd.log");
+        pid = spawn({std::string(POND_BIN_DIR) + "/pondd", "-c", conf}, conf + ".log");
         return pid > 0 && until([&] { return port_open(port); }, 20000);
     }
 
     void down() { stop(pid); }
+
+    /* Set this up as another pondd of `first`'s Pond: the same data folder and database, a port of its own. */
+    void twin(const PondProc &first)
+    {
+        dir = first.dir;
+        conf = first.conf + ".twin";
+        id = first.id;
+        memcpy(seal_pub, first.seal_pub, sizeof seal_pub);
+        sealed = first.sealed;
+        extra = first.extra;
+        wait_ms = first.wait_ms;
+        port = free_port();
+        write_conf("127.0.0.1", "");
+    }
 
     ~PondProc() { down(); }
 

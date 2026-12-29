@@ -63,7 +63,8 @@ Task<Answer> Service::message_edit(std::string member, int64_t channel, int64_t 
     }
     if (keep && keep->size() > FILES_PER_MESSAGE)
         co_return fail(400, "bad_file");
-    if (!send_limit_.take(member, now_ms()))
+    const bool may_send = co_await send_limit(member);
+    if (!may_send)
         co_return fail(429, "slow_down");
     if (int64_t until = muted_until(member); until >= 0) /* muted: nothing they write changes (docs/design.md, "Muting") */
         co_return muted_answer(until);
@@ -303,7 +304,8 @@ Task<Answer> Service::react(std::string member, int64_t channel, int64_t message
 {
     if (!emoji_ok(emoji))
         co_return fail(400, "bad_emoji");
-    if (!send_limit_.take(member, now_ms()))
+    const bool may_send = co_await send_limit(member);
+    if (!may_send)
         co_return fail(429, "slow_down");
     if (int64_t until = muted_until(member); until >= 0 && add) /* muted: they may still take one back */
         co_return muted_answer(until);

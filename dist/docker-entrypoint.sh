@@ -7,11 +7,14 @@
 #   (POND_PORT, the older name, sets both)
 #   POND_DB_HOST      MariaDB (default "db", compose.yaml's), POND_DB_PORT (3306), POND_DB_USER (pond),
 #   POND_DB_PASSWORD  POND_DB_NAME (pond)
+#   POND_REDIS_HOST   Redis or Valkey, when several containers serve one Pond (docs/scaling.md); POND_REDIS_PORT (6379),
+#                     POND_REDIS_PASSWORD
 # Then, if the Pond has no key yet: with POND_NAME set, `pondctl init "$POND_NAME"` once MariaDB answers; without it, wait
 # until someone runs `docker exec -it <container> pondctl init "My Pond"`. Arguments go to pondd.
 set -eu
 cd /data
 config=/data/pond.yaml
+HOSTNAME=${HOSTNAME:-$$}
 
 quote() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g')"; }
 
@@ -46,8 +49,19 @@ if [ ! -e "$config" ]; then
         echo "  user: $(quote "${POND_DB_USER:-pond}")"
         echo "  password: $(quote "${POND_DB_PASSWORD:-}")"
         echo "  name: $(quote "${POND_DB_NAME:-pond}")"
-    } > "$config"
-    chmod 600 "$config"
+        if [ -n "${POND_REDIS_HOST:-}" ]; then
+            echo
+            echo "# Several pondds serve this Pond, and share through Redis. Voice then needs a voice server."
+            echo "redis:"
+            echo "  host: $(quote "$POND_REDIS_HOST")"
+            echo "  port: ${POND_REDIS_PORT:-6379}"
+            if [ -n "${POND_REDIS_PASSWORD:-}" ]; then
+                echo "  password: $(quote "$POND_REDIS_PASSWORD")"
+            fi
+        fi
+    } > "$config.$HOSTNAME"
+    chmod 600 "$config.$HOSTNAME"
+    mv "$config.$HOSTNAME" "$config"   # whole or not at all: containers sharing /data may start together
 fi
 if ! grep -q '^address:' "$config"; then
     echo "docker-entrypoint: $config has no address, so invite links won't work; set POND_ADDRESS or edit it" >&2

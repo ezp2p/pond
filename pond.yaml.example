@@ -24,9 +24,19 @@ data_dir: /var/lib/pond
 # Threads answering requests; 0 is one per CPU.
 threads: 0
 
+# Redis, or Valkey (6.2 or later): only when several pondds serve this Pond, sharing this data_dir and database
+# (docs/scaling.md). The Pond's own voice is then off, and voice needs a voice server.
+# redis:
+#   host: valkey.example.org
+#   port: 6379
+#   username: ""
+#   password: ""
+#   database: 0
+
 # Voice channels. `voice: false` turns them off.
 # voice:
 #   max_in_channel: 0     # 0 is no limit
+#   own: true           # the Pond carries voice itself; false leaves it to voice servers
 #   location: AU-WA       # where this is (ISO 3166-2: a country, or a state), for channels that ask for one
 
 # A voice server: a pondd that carries voice for a Pond on another machine, and nothing else. It needs no database. Set

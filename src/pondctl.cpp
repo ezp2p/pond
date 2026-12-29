@@ -287,7 +287,7 @@ static int key_allow(const Config &cfg, bool allow, const std::string &who)
 {
     std::string err, id = who;
     DbPtr db = connect_db(cfg.db);
-    if (!migrate(db, err))
+    if (!migrate(db, cfg.db, err))
         return die(err);
     Who w;
     if (find_member(db, who, w, err))
@@ -450,7 +450,7 @@ int main(int argc, char **argv)
     }
 
     DbPtr db = connect_db(cfg.db);
-    if (!migrate(db, err))
+    if (!migrate(db, cfg.db, err))
         return die(err);
     Service svc(db, key, cfg.data_dir);
     /* invites carry the Pond's sealing key, `k` (spec/09, "First contact"): the join is sealed to it, so nothing in it can be

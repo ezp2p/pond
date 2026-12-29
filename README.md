@@ -37,6 +37,12 @@ scripts/build.sh                           # builds and runs the tests (each tes
 The end-to-end test also needs a built Puddle to join the Pond with: it looks for `../puddle/build/puddled` (set
 `-DPUDDLED=` for another), and is skipped without one.
 
+## Several pondds
+
+One `pondd` needs only MariaDB. To run several behind a load balancer, on Kubernetes with an autoscaler for instance, add
+Redis or Valkey (`redis:` in `pond.yaml`), give them all the same data folder, and put voice on voice servers.
+[The wiki](https://www.ezp2p.org/wiki/pond/scaling/) says how, and [dist/kubernetes](dist/kubernetes) has manifests.
+
 ## Upgrades
 
 Nobody recreates a Pond to update it. A change to the database is a new step in `migrate` (`src/db.cpp`), which `pondd`
